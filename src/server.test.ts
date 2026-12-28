@@ -40,6 +40,7 @@ describe("server startup", () => {
       readFileSync(resolve(process.cwd(), "vercel.json"), "utf8"),
     ) as {
       framework: unknown;
+      outputDirectory: string;
       functions?: Record<string, unknown>;
       rewrites: Array<{ source: string; destination: string }>;
     };
@@ -50,6 +51,7 @@ describe("server startup", () => {
     };
 
     expect(vercelConfigFile.framework).toBeNull();
+    expect(vercelConfigFile.outputDirectory).toBe(".");
     expect(vercelConfigFile.functions).toBeUndefined();
     expect(vercelConfigFile.rewrites).toEqual([
       { source: "/(.*)", destination: "/api" },

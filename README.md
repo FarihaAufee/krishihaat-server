@@ -25,7 +25,7 @@ npm run dev
 
 The Express application is exposed as a Vercel Node.js function from `api/index.ts`; `vercel.json` rewrites requests to that handler. Local development remains `npm run dev`. The Vercel function disables platform body parsing so the existing Express `express.raw()` Stripe webhook middleware receives the unmodified request bytes before JSON parsing.
 
-Configure the Vercel project with the server repository as its Root Directory, Framework Preset `Other`, Build Command `npm run build`, and no Output Directory. The Node.js 22.x runtime is selected through `engines.node` in `package.json`; do not set a `runtime` field in `vercel.json`. Only `api/index.ts` in `api/` is deployed as a Vercel Function (`framework: null` in `vercel.json` prevents `src/server.ts` from being detected as a function). Do not add a custom `PORT`; Vercel supplies the function runtime.
+Configure the Vercel project with the server repository as its Root Directory, Framework Preset `Other`, Build Command `npm run build`, and Output Directory `.` (set in `vercel.json` so the static builder does not look for a `public` directory). The Node.js 22.x runtime is selected through `engines.node` in `package.json`; do not set a `runtime` field in `vercel.json`. Only `api/index.ts` in `api/` is deployed as a Vercel Function (`framework: null` in `vercel.json` prevents `src/server.ts` from being detected as a function). Do not add a custom `PORT`; Vercel supplies the function runtime.
 
 Set these Production Environment Variables:
 
