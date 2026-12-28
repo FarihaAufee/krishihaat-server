@@ -48,10 +48,21 @@ export const getBetterAuthSecret = (): string => {
   return secret;
 };
 
+const stripQuotes = (value: string): string => {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+};
+
 const splitOrigins = (value?: string): string[] =>
   (value ?? "")
-    .split(",")
-    .map((origin) => origin.trim())
+    .split(/[\s,]+/)
+    .map(stripQuotes)
     .filter(Boolean);
 
 const isInIpv4Range = (
@@ -132,36 +143,51 @@ const isPublicHostname = (hostname: string): boolean => {
   );
 };
 
+const getProductionHttpsUrlError = (
+  value: string,
+  requireOriginOnly: boolean,
+): string => {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return "value is not a valid absolute URL; remove surrounding quotes and extra characters";
+  }
+
+  if (url.protocol !== "https:") {
+    return "use https:// rather than http:// or another protocol";
+  }
+  if (url.username !== "" || url.password !== "") {
+    return "remove embedded credentials from the URL";
+  }
+  if (!isPublicHostname(url.hostname)) {
+    return "use a public hostname; localhost, private IPs, and local domains are rejected";
+  }
+  if (url.hash !== "") {
+    return "remove the URL fragment";
+  }
+  if (requireOriginOnly && (url.pathname !== "/" || url.search !== "")) {
+    return "use an origin only; remove any path such as /api or /api/auth and any query string";
+  }
+
+  return "";
+};
+
 const validateProductionHttpsUrl = (
   name: string,
   value: string,
   requireOriginOnly: boolean,
 ): void => {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
+  const reason = getProductionHttpsUrlError(value, requireOriginOnly);
+  if (reason) {
     throw new Error(
-      `${name} must be a public HTTPS ${requireOriginOnly ? "origin" : "URL"} in production`,
-    );
-  }
-
-  if (
-    url.protocol !== "https:" ||
-    url.username !== "" ||
-    url.password !== "" ||
-    !isPublicHostname(url.hostname) ||
-    url.hash !== "" ||
-    (requireOriginOnly && (url.pathname !== "/" || url.search !== ""))
-  ) {
-    throw new Error(
-      `${name} must be a public HTTPS ${requireOriginOnly ? "origin" : "URL"} in production`,
+      `${name} must be a public HTTPS ${requireOriginOnly ? "origin" : "URL"} in production (${reason})`,
     );
   }
 };
 
 const validateProductionOrigins = (): void => {
-  const authUrl = process.env.BETTER_AUTH_URL?.trim();
+  const authUrl = stripQuotes(process.env.BETTER_AUTH_URL ?? "");
   if (!authUrl) {
     throw new Error("BETTER_AUTH_URL is required in production");
   }
@@ -171,9 +197,14 @@ const validateProductionOrigins = (): void => {
   if (clientUrls.length === 0) {
     throw new Error("CLIENT_URL is required in production");
   }
-  for (const clientUrl of clientUrls) {
-    validateProductionHttpsUrl("CLIENT_URL", clientUrl, true);
-  }
+  clientUrls.forEach((clientUrl, index) => {
+    const reason = getProductionHttpsUrlError(clientUrl, true);
+    if (reason) {
+      throw new Error(
+        `CLIENT_URL must be a public HTTPS origin in production (entry ${index + 1}: ${reason})`,
+      );
+    }
+  });
 
   for (const trustedOrigin of splitOrigins(process.env.TRUSTED_ORIGINS)) {
     validateProductionHttpsUrl("TRUSTED_ORIGINS", trustedOrigin, true);
@@ -221,7 +252,7 @@ const uniqueOrigins = (origins: string[]): string[] => {
 };
 
 export const getServerUrl = (): string => {
-  const configured = process.env.BETTER_AUTH_URL?.trim();
+  const configured = stripQuotes(process.env.BETTER_AUTH_URL ?? "");
 
   if (configured) {
     return normalizeOrigin(configured) ?? configured.replace(/\/$/, "");

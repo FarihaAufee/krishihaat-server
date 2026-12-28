@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { getBetterAuthSecret, validateStartupConfig } from "./env.js";
+import {
+  getBetterAuthSecret,
+  getClientOrigins,
+  getServerUrl,
+  getTrustedOrigins,
+  validateStartupConfig,
+} from "./env.js";
 
 const originalEnv = process.env;
 const productionEnv = (overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
@@ -99,6 +105,46 @@ describe("startup configuration", () => {
     });
 
     expect(() => validateStartupConfig()).not.toThrow();
+  });
+
+  it("accepts quoted values, trailing slashes, and whitespace-separated origin lists", () => {
+    process.env = productionEnv({
+      BETTER_AUTH_URL: '  "https://api.krishihaat.com/"  ',
+      CLIENT_URL:
+        '"https://krishihaat.com/"\n  https://shop.krishihaat.com ,  https://admin.krishihaat.com  ',
+    });
+
+    expect(() => validateStartupConfig()).not.toThrow();
+    expect(getServerUrl()).toBe("https://api.krishihaat.com");
+    expect(getClientOrigins()).toEqual([
+      "https://krishihaat.com",
+      "https://shop.krishihaat.com",
+      "https://admin.krishihaat.com",
+    ]);
+    expect(getTrustedOrigins()).toContain("https://api.krishihaat.com");
+  });
+
+  it("reports the specific reason and failing CLIENT_URL entry", () => {
+    process.env = productionEnv({
+      BETTER_AUTH_URL: "https://krishihaat-server.vercel.app/api/auth",
+    });
+    expect(() => validateStartupConfig()).toThrow(
+      /BETTER_AUTH_URL must be a public HTTPS origin in production \(use an origin only/,
+    );
+
+    process.env = productionEnv({
+      CLIENT_URL: "https://krishihaat.com, http://localhost:3000",
+    });
+    expect(() => validateStartupConfig()).toThrow(
+      /CLIENT_URL must be a public HTTPS origin in production \(entry 2: use https:\/\//,
+    );
+
+    process.env = productionEnv({
+      CLIENT_URL: '"https://krishihaat.com',
+    });
+    expect(() => validateStartupConfig()).toThrow(
+      /CLIENT_URL must be a public HTTPS origin in production \(entry 1: value is not a valid absolute URL/,
+    );
   });
 
   it("requires production origins and permits local development origins", () => {
