@@ -51,7 +51,7 @@ describe("server startup", () => {
     };
 
     expect(vercelConfigFile.framework).toBeNull();
-    expect(vercelConfigFile.outputDirectory).toBe(".");
+    expect(vercelConfigFile.outputDirectory).toBe("public");
     expect(vercelConfigFile.functions).toBeUndefined();
     expect(vercelConfigFile.rewrites).toEqual([
       { source: "/(.*)", destination: "/api" },

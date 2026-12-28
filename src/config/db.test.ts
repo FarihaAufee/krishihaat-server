@@ -63,7 +63,20 @@ describe("db index initialization", () => {
   });
 
   afterEach(() => {
-    process.env.MONGODB_URI = originalUri;
+    if (originalUri === undefined) {
+      delete process.env.MONGODB_URI;
+    } else {
+      process.env.MONGODB_URI = originalUri;
+    }
+  });
+
+  it("fails with an actionable error when MONGODB_URI is missing", async () => {
+    delete process.env.MONGODB_URI;
+
+    await expect(connectDB()).rejects.toThrow(
+      "MONGODB_URI is required. Set it in Vercel Environment Variables (or in .env for local development).",
+    );
+    expect(mongooseMock.connect).not.toHaveBeenCalled();
   });
 
   it("connects with autoIndex disabled and ensures indexes sequentially", async () => {

@@ -55,11 +55,14 @@ export const ensureIndexes = async (): Promise<void> => {
 };
 
 const connectDB = async (): Promise<MongoConnection> => {
-  if (!process.env.MONGODB_URI) {
-    throw new Error("MONGODB_URI is missing in .env");
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) {
+    throw new Error(
+      "MONGODB_URI is required. Set it in Vercel Environment Variables (or in .env for local development).",
+    );
   }
 
-  await mongoose.connect(process.env.MONGODB_URI, {
+  await mongoose.connect(uri, {
     autoIndex: false,
   });
   await ensureIndexes();
