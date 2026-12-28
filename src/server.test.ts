@@ -35,21 +35,26 @@ describe("server startup", () => {
     expect(vercelConfig.api.bodyParser).toBe(false);
   });
 
-  it("configures Vercel with only api/index.ts as a Node.js 22 function", () => {
+  it("configures Vercel with only api/index.ts and selects Node.js 22 via engines", () => {
     const vercelConfigFile = JSON.parse(
       readFileSync(resolve(process.cwd(), "vercel.json"), "utf8"),
     ) as {
       framework: unknown;
-      functions: Record<string, { runtime: string }>;
+      functions?: Record<string, unknown>;
       rewrites: Array<{ source: string; destination: string }>;
+    };
+    const packageFile = JSON.parse(
+      readFileSync(resolve(process.cwd(), "package.json"), "utf8"),
+    ) as {
+      engines: { node: string };
     };
 
     expect(vercelConfigFile.framework).toBeNull();
-    expect(Object.keys(vercelConfigFile.functions)).toEqual(["api/index.ts"]);
-    expect(vercelConfigFile.functions["api/index.ts"].runtime).toBe("nodejs22.x");
+    expect(vercelConfigFile.functions).toBeUndefined();
     expect(vercelConfigFile.rewrites).toEqual([
       { source: "/(.*)", destination: "/api" },
     ]);
+    expect(packageFile.engines.node).toBe("22.x");
   });
 
   afterEach(() => {

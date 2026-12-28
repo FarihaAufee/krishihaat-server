@@ -16,6 +16,9 @@
   "author": "",
   "license": "ISC",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.31",
     "@google/genai": "^1.52.0",
