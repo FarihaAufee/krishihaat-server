@@ -115,4 +115,39 @@ describe("Stripe webhook controller", () => {
     );
     expect(processingErrorRes.status).toHaveBeenCalledWith(500);
   });
+
+  it("returns 503 without verifying signatures when the webhook secret is missing or invalid", async () => {
+    getStripeWebhookSecret.mockImplementation(() => {
+      throw new Error("STRIPE_WEBHOOK_SECRET is required");
+    });
+    const missingSecretRes = createMockRes();
+
+    await stripeWebhook(
+      { body: Buffer.from("{}"), get: () => "sig_test" } as Request,
+      missingSecretRes,
+      vi.fn(),
+    );
+
+    expect(missingSecretRes.status).toHaveBeenCalledWith(503);
+    expect(missingSecretRes.json).toHaveBeenCalledWith({
+      received: false,
+      message: "Webhook is unavailable",
+    });
+    expect(stripeClient.webhooks.constructEvent).not.toHaveBeenCalled();
+    expect(paymentService.handleStripeWebhookEvent).not.toHaveBeenCalled();
+
+    getStripeWebhookSecret.mockImplementation(() => {
+      throw new Error("STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret");
+    });
+    const invalidSecretRes = createMockRes();
+
+    await stripeWebhook(
+      { body: Buffer.from("{}"), get: () => "sig_test" } as Request,
+      invalidSecretRes,
+      vi.fn(),
+    );
+
+    expect(invalidSecretRes.status).toHaveBeenCalledWith(503);
+    expect(stripeClient.webhooks.constructEvent).not.toHaveBeenCalled();
+  });
 });

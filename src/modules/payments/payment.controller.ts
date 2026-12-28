@@ -74,12 +74,6 @@ export const listAdminPayments = handle(async (_req, res) => {
 });
 
 export const stripeWebhook: RequestHandler = async (req, res) => {
-  const signature = req.get("stripe-signature");
-  if (!signature || !Buffer.isBuffer(req.body)) {
-    res.status(400).json({ received: false, message: "Invalid webhook request" });
-    return;
-  }
-
   let stripe;
   let webhookSecret: string;
   try {
@@ -87,7 +81,13 @@ export const stripeWebhook: RequestHandler = async (req, res) => {
     webhookSecret = getStripeWebhookSecret();
   } catch (error) {
     console.error("Stripe webhook configuration error:", error);
-    res.status(500).json({ received: false, message: "Webhook is unavailable" });
+    res.status(503).json({ received: false, message: "Webhook is unavailable" });
+    return;
+  }
+
+  const signature = req.get("stripe-signature");
+  if (!signature || !Buffer.isBuffer(req.body)) {
+    res.status(400).json({ received: false, message: "Invalid webhook request" });
     return;
   }
 

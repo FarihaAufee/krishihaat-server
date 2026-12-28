@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { isValidStripeWebhookSecret } from "./stripe.js";
 
 const DEFAULT_CLIENT_URL = "http://localhost:3000";
 const MIN_AUTH_SECRET_LENGTH = 32;
@@ -186,14 +187,12 @@ const validateStripeConfig = (): void => {
   if (secretKey && !secretKey.startsWith("sk_test_")) {
     throw new Error("STRIPE_SECRET_KEY must be a Stripe test-mode secret key");
   }
+  if (webhookSecret && !isValidStripeWebhookSecret(webhookSecret)) {
+    throw new Error("STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret");
+  }
 
-  if (process.env.NODE_ENV === "production") {
-    if (!secretKey) {
-      throw new Error("STRIPE_SECRET_KEY is required in production");
-    }
-    if (!webhookSecret) {
-      throw new Error("STRIPE_WEBHOOK_SECRET is required in production");
-    }
+  if (process.env.NODE_ENV === "production" && !secretKey) {
+    throw new Error("STRIPE_SECRET_KEY is required in production");
   }
 };
 

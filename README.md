@@ -34,7 +34,7 @@ Set these Production Environment Variables:
 - `BETTER_AUTH_URL` - public HTTPS origin of this Vercel deployment, without a path.
 - `CLIENT_URL` - comma-separated public HTTPS frontend origin(s), without paths.
 - `STRIPE_SECRET_KEY` - Stripe test-mode secret beginning with `sk_test_`.
-- `STRIPE_WEBHOOK_SECRET` - webhook signing secret beginning with `whsec_`.
+- `STRIPE_WEBHOOK_SECRET` - webhook signing secret beginning with `whsec_`; not required for the app to start, but until a valid secret is configured `/api/payments/webhook` returns HTTP 503 instead of processing events.
 
 Optional variables are `TRUSTED_ORIGINS` (additional comma-separated public HTTPS origins), `JWT_EXPIRES_IN` (default `7d`), `PENDING_ORDER_EXPIRY_MINUTES` (default `30`), `GEMINI_API_KEY`, and `GEMINI_MODEL`. Vercel sets `NODE_ENV=production` for Production deployments. Add secrets through Vercel's Environment Variables settings; never use client-exposed `NEXT_PUBLIC_` names for server secrets.
 

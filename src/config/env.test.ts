@@ -33,7 +33,7 @@ describe("startup configuration", () => {
     );
   });
 
-  it("requires Stripe test credentials in production", () => {
+  it("requires the Stripe test secret in production but not the webhook secret", () => {
     process.env = productionEnv();
     expect(() => validateStartupConfig()).not.toThrow();
 
@@ -43,8 +43,17 @@ describe("startup configuration", () => {
     );
 
     process.env = productionEnv({ STRIPE_WEBHOOK_SECRET: "" });
+    expect(() => validateStartupConfig()).not.toThrow();
+
+    delete process.env.STRIPE_WEBHOOK_SECRET;
+    expect(() => validateStartupConfig()).not.toThrow();
+  });
+
+  it("rejects an invalid Stripe webhook secret format", () => {
+    process.env = productionEnv({ STRIPE_WEBHOOK_SECRET: "not-a-webhook-secret" });
+
     expect(() => validateStartupConfig()).toThrow(
-      "STRIPE_WEBHOOK_SECRET is required in production",
+      "STRIPE_WEBHOOK_SECRET must be a Stripe webhook signing secret",
     );
   });
 

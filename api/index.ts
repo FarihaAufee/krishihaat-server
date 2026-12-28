@@ -1,3 +1,4 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { app } from "../src/server.js";
 
 export const config = {
@@ -6,4 +7,6 @@ export const config = {
   },
 };
 
-export default app;
+export default (req: IncomingMessage, res: ServerResponse): void => {
+  app(req, res);
+};

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import vercelHandler, { config as vercelConfig } from "../api/index.js";
 
@@ -28,9 +30,26 @@ describe("server startup", () => {
     process.env.NODE_ENV = "test";
   });
 
-  it("exports the Express app to Vercel without pre-parsing request bodies", () => {
-    expect(vercelHandler).toBe(app);
+  it("exports a default Express handler to Vercel without pre-parsing request bodies", () => {
+    expect(typeof vercelHandler).toBe("function");
     expect(vercelConfig.api.bodyParser).toBe(false);
+  });
+
+  it("configures Vercel with only api/index.ts as a Node.js 22 function", () => {
+    const vercelConfigFile = JSON.parse(
+      readFileSync(resolve(process.cwd(), "vercel.json"), "utf8"),
+    ) as {
+      framework: unknown;
+      functions: Record<string, { runtime: string }>;
+      rewrites: Array<{ source: string; destination: string }>;
+    };
+
+    expect(vercelConfigFile.framework).toBeNull();
+    expect(Object.keys(vercelConfigFile.functions)).toEqual(["api/index.ts"]);
+    expect(vercelConfigFile.functions["api/index.ts"].runtime).toBe("nodejs22.x");
+    expect(vercelConfigFile.rewrites).toEqual([
+      { source: "/(.*)", destination: "/api" },
+    ]);
   });
 
   afterEach(() => {
