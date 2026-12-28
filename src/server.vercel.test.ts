@@ -72,6 +72,7 @@ describe("Vercel production deployment", () => {
 
     const { server, vercel } = await loadModules();
     expect(typeof vercel.default).toBe("function");
+    expect(process.env.STRIPE_WEBHOOK_SECRET).toBeUndefined();
     await server.initializeServer();
     const port = await startHttpServer(vercel.default);
 

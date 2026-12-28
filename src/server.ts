@@ -19,7 +19,13 @@ import {
   stripeWebhookRouter,
 } from "./modules/payments/payment.routes.js";
 
-dotenv.config();
+if (
+  process.env.VERCEL !== "1" &&
+  process.env.NODE_ENV !== "production" &&
+  process.env.NODE_ENV !== "test"
+) {
+  dotenv.config();
+}
 
 export const app = express();
 const PORT = process.env.PORT || 5000;
