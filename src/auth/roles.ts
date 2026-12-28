@@ -6,8 +6,19 @@ export type Role = (typeof ROLES)[number];
 
 export type PublicRegistrationRole = (typeof PUBLIC_REGISTRATION_ROLES)[number];
 
+const ROLE_CAPABILITIES: Record<Role, readonly Role[]> = {
+  user: ["user"],
+  operator: ["user", "operator"],
+  admin: ["admin"],
+};
+
 export const isRole = (value: unknown): value is Role =>
   typeof value === "string" && (ROLES as readonly string[]).includes(value);
+
+export const hasRoleCapability = (
+  role: unknown,
+  capability: Role,
+): boolean => isRole(role) && ROLE_CAPABILITIES[role].includes(capability);
 
 export const isPublicRegistrationRole = (
   value: unknown,
@@ -18,4 +29,8 @@ export const isPublicRegistrationRole = (
 export const isRoleAllowed = (
   role: unknown,
   allowedRoles: readonly Role[],
-): role is Role => isRole(role) && allowedRoles.includes(role);
+): boolean =>
+  isRole(role) &&
+  allowedRoles.some((allowedRole) =>
+    ROLE_CAPABILITIES[role].includes(allowedRole),
+  );

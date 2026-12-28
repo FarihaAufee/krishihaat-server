@@ -7,7 +7,7 @@ import {
   normalizeCount,
   normalizeDate,
   normalizeDocuments,
-  normalizeGatewayPaymentStatus,
+  normalizePaymentStatus,
   normalizeObjectId,
   normalizeOrderPaymentStatus,
   normalizeOrderStatus,
@@ -63,8 +63,8 @@ describe("admin overview aggregation validation", () => {
     expect(normalizeOrderPaymentStatus("unknown")).toBeNull();
     expect(normalizeBatchStatus("open")).toBe("open");
     expect(normalizeBatchStatus("unknown")).toBeNull();
-    expect(normalizeGatewayPaymentStatus("VALID")).toBe("VALID");
-    expect(normalizeGatewayPaymentStatus("PENDING")).toBeNull();
+    expect(normalizePaymentStatus("VALID")).toBe("VALID");
+    expect(normalizePaymentStatus("PENDING")).toBe("PENDING");
     expect(normalizeResolutionOutcome("refund_pending")).toBe("refund_pending");
     expect(normalizeResolutionOutcome("other")).toBeUndefined();
   });

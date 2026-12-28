@@ -1,5 +1,6 @@
 import type { Request, RequestHandler, Response } from "express";
 import type { AuthenticatedUser } from "../../auth/identity.js";
+import { hasRoleCapability } from "../../auth/roles.js";
 import { BatchError } from "./batch.errors.js";
 import * as batchService from "./batch.service.js";
 import {
@@ -51,7 +52,7 @@ const requireOperator = (req: Request): AuthenticatedUser => {
     throw new BatchError(401, "Authentication required", "AUTHENTICATION_REQUIRED");
   }
 
-  if (user.role !== "operator" || !user.isVerified) {
+  if (!hasRoleCapability(user.role, "operator") || !user.isVerified) {
     throw new BatchError(
       403,
       "A verified operator account is required",
@@ -83,6 +84,13 @@ export const listMyBatches = handle(async (req, res) => {
 
 export const getBatchById = handle(async (req, res) => {
   const batch = await batchService.getBatchById(req.params.id);
+  sendSuccess(res, 200, "Batch retrieved", batch);
+});
+
+export const getAdminBatchById = handle(async (req, res) => {
+  const batch = await batchService.getBatchById(req.params.id, {
+    includeOperatorEmail: true,
+  });
   sendSuccess(res, 200, "Batch retrieved", batch);
 });
 

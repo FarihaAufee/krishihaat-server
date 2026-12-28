@@ -1,23 +1,23 @@
+import express from "express";
 import { Router } from "express";
 import { verifyAdmin, verifyBuyer, verifyToken } from "../../middleware/auth.js";
 import {
-  cancelCallback,
-  failCallback,
   initializePayment,
-  ipnCallback,
   listAdminPayments,
   listMyPayments,
-  successCallback,
+  stripeWebhook,
 } from "./payment.controller.js";
 
 export const paymentRouter = Router();
+export const stripeWebhookRouter = Router();
 
 paymentRouter.post("/init", verifyToken, verifyBuyer, initializePayment);
 paymentRouter.get("/my", verifyToken, verifyBuyer, listMyPayments);
-paymentRouter.post("/callbacks/success", successCallback);
-paymentRouter.post("/callbacks/fail", failCallback);
-paymentRouter.post("/callbacks/cancel", cancelCallback);
-paymentRouter.post("/callbacks/ipn", ipnCallback);
+stripeWebhookRouter.post(
+  "/",
+  express.raw({ type: "application/json", limit: "1mb" }),
+  stripeWebhook,
+);
 
 export const adminPaymentRouter = Router();
 

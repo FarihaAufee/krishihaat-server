@@ -9,12 +9,14 @@ import { getAuth } from "./config/auth.js";
 import { getTrustedOrigins, validateStartupConfig } from "./config/env.js";
 import adminRouter from "./modules/admin/admin.routes.js";
 import batchRouter from "./modules/batches/batch.routes.js";
+import chatRouter from "./modules/chat/chat.routes.js";
 import cropRouter from "./modules/crops/crop.routes.js";
 import orderRouter from "./modules/orders/order.routes.js";
 import { startPendingOrderExpiry } from "./modules/orders/order-expiry.service.js";
 import {
   adminPaymentRouter,
   paymentRouter,
+  stripeWebhookRouter,
 } from "./modules/payments/payment.routes.js";
 
 dotenv.config();
@@ -22,6 +24,21 @@ dotenv.config();
 export const app = express();
 const PORT = process.env.PORT || 5000;
 const allowedOrigins = new Set(getTrustedOrigins());
+let serverInitialization: Promise<void> | undefined;
+
+export const initializeServer = (): Promise<void> => {
+  if (!serverInitialization) {
+    serverInitialization = (async () => {
+      validateStartupConfig();
+      await connectDB();
+    })().catch((error: unknown) => {
+      serverInitialization = undefined;
+      throw error;
+    });
+  }
+
+  return serverInitialization;
+};
 
 app.use(
   cors({
@@ -37,6 +54,15 @@ app.use(
   }),
 );
 
+app.use(async (_req, _res, next) => {
+  try {
+    await initializeServer();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.all("/api/auth/*splat", async (req: Request, res: Response, next: NextFunction) => {
   try {
     await toNodeHandler(getAuth())(req, res);
@@ -45,8 +71,9 @@ app.all("/api/auth/*splat", async (req: Request, res: Response, next: NextFuncti
   }
 });
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use("/api/payments/webhook", stripeWebhookRouter);
+app.use(express.json({ limit: "32kb" }));
+app.use(express.urlencoded({ extended: true, limit: "32kb" }));
 
 app.get("/", (_req, res) => {
   res.json({
@@ -57,14 +84,25 @@ app.get("/", (_req, res) => {
 
 app.use("/api/crops", cropRouter);
 app.use("/api/batches", batchRouter);
+app.use("/api/chat", chatRouter);
 app.use("/api/orders", orderRouter);
 app.use("/api/payments", paymentRouter);
 app.use("/api/admin", adminPaymentRouter);
 app.use("/api/admin", adminRouter);
 
+app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled server error:", error);
+  if (res.headersSent) {
+    return;
+  }
+  res.status(500).json({
+    success: false,
+    message: "Internal server error",
+  });
+});
+
 export const startServer = async (): Promise<void> => {
-  validateStartupConfig();
-  await connectDB();
+  await initializeServer();
   startPendingOrderExpiry();
 
   app.listen(PORT, () => {
@@ -73,7 +111,11 @@ export const startServer = async (): Promise<void> => {
 };
 
 const entrypoint = process.argv[1];
-if (entrypoint && pathToFileURL(resolve(entrypoint)).href === import.meta.url) {
+if (
+  process.env.VERCEL !== "1" &&
+  entrypoint &&
+  pathToFileURL(resolve(entrypoint)).href === import.meta.url
+) {
   startServer().catch((error: unknown) => {
     console.error("Server startup failed:", error);
     process.exit(1);

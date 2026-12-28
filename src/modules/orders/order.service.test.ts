@@ -170,14 +170,16 @@ describe("order service", () => {
     expect(first.tranId).not.toBe(second.tranId);
   });
 
-  it("allows only role user to create orders", async () => {
-    await expect(
-      createOrder(body, { ...buyer, role: "operator" }),
-    ).rejects.toMatchObject({
-      status: 403,
-      code: "BUYER_ONLY",
-    });
-    expect(orderModel.create).not.toHaveBeenCalled();
+  it("allows an operator to place buyer orders", async () => {
+    const result = await createOrder(body, operator);
+
+    expect(result.buyerEmail).toBe("operator@example.com");
+    expect(orderModel.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        buyerName: "Operator One",
+        buyerEmail: "operator@example.com",
+      }),
+    );
   });
 
   it("rejects quantities outside batch limits", async () => {
@@ -249,6 +251,12 @@ describe("order service", () => {
     });
 
     await expect(getOrderById(orderId, operator)).resolves.toMatchObject({
+      id: orderId,
+    });
+
+    await expect(
+      getOrderById(orderId, { ...operator, email: "buyer@example.com" }),
+    ).resolves.toMatchObject({
       id: orderId,
     });
 

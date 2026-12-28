@@ -4,33 +4,12 @@ export type InitializePaymentInput = {
   orderId: string;
 };
 
-export type SuccessCallbackInput = {
-  valId: string;
-  tranId: string;
-  cardType?: string;
-};
-
-export type FailureCallbackInput = {
-  tranId: string;
-  cardType?: string;
-};
-
-export type IpnCallbackInput = {
-  tranId: string;
-  valId?: string;
-  status?: string;
-  cardType?: string;
-};
-
 const FORBIDDEN_FIELDS = [
   "amount",
   "totalAmount",
   "currency",
   "tranId",
   "status",
-  "valId",
-  "val_id",
-  "cardType",
   "buyerEmail",
   "operatorEmail",
   "cropName",
@@ -93,68 +72,4 @@ export const parseInitializePaymentInput = (
   }
 
   return { orderId };
-};
-
-export const parseSuccessCallback = (
-  body: unknown,
-): SuccessCallbackInput => {
-  if (!isRecord(body)) {
-    fail("Callback payload must be an object");
-  }
-
-  const valId = readString(body, "val_id", "val_id", true);
-  const tranId = readString(body, "tran_id", "tran_id", true);
-  const cardType = readString(body, "card_type", "card_type", false);
-
-  if (!valId || !tranId) {
-    fail("val_id and tran_id are required");
-  }
-
-  return {
-    valId,
-    tranId,
-    ...(cardType ? { cardType } : {}),
-  };
-};
-
-export const parseFailureCallback = (
-  body: unknown,
-): FailureCallbackInput => {
-  if (!isRecord(body)) {
-    fail("Callback payload must be an object");
-  }
-
-  const tranId = readString(body, "tran_id", "tran_id", true);
-  const cardType = readString(body, "card_type", "card_type", false);
-
-  if (!tranId) {
-    fail("tran_id is required");
-  }
-
-  return {
-    tranId,
-    ...(cardType ? { cardType } : {}),
-  };
-};
-
-export const parseIpnCallback = (body: unknown): IpnCallbackInput => {
-  if (!isRecord(body)) {
-    fail("IPN payload must be an object");
-  }
-
-  const tranId = readString(body, "tran_id", "tran_id", true);
-  const valId = readString(body, "val_id", "val_id", false);
-  const statusRaw = readString(body, "status", "status", false);
-  const cardType = readString(body, "card_type", "card_type", false);
-
-  if (!tranId) {
-    fail("tran_id is required");
-  }
-
-  return {
-    tranId,
-    ...(valId ? { valId } : {}),
-    ...(statusRaw ? { status: statusRaw.toUpperCase() } : {}),
-    ...(cardType ? { cardType } : {}),
-  };
 };

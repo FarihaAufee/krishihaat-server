@@ -4,6 +4,7 @@ import {
   changeBatchStatus,
   createBatch,
   deleteBatch,
+  getAdminBatchById,
   getBatchById,
   listAllBatches,
   listBatchOrders,
@@ -16,7 +17,7 @@ const router = Router();
 
 router.get("/", listBatches);
 router.get("/admin", verifyToken, verifyAdmin, listAllBatches);
-router.get("/admin/:id", verifyToken, verifyAdmin, getBatchById);
+router.get("/admin/:id", verifyToken, verifyAdmin, getAdminBatchById);
 router.get("/my", verifyToken, verifyVerifiedOperator, listMyBatches);
 router.get("/:id/orders", verifyToken, verifyVerifiedOperator, listBatchOrders);
 router.get("/:id", getBatchById);

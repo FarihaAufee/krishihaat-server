@@ -9,19 +9,8 @@ const productionEnv = (overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => 
   BETTER_AUTH_URL: "https://api.krishihaat.com",
   CLIENT_URL: "https://krishihaat.com,https://shop.krishihaat.com",
   TRUSTED_ORIGINS: "https://admin.krishihaat.com",
-  SSLCOMMERZ_API_URL: "https://securepay.sslcommerz.com/gwprocess/v4/api.php",
-  SSLCOMMERZ_VALIDATION_URL:
-    "https://securepay.sslcommerz.com/validator/api/validationserverAPI.php",
-  SSLCOMMERZ_QUERY_URL:
-    "https://securepay.sslcommerz.com/validator/api/merchantTransIDvalidationAPI.php",
-  SSLCOMMERZ_SUCCESS_URL:
-    "https://api.krishihaat.com/api/payments/callbacks/success",
-  SSLCOMMERZ_FAIL_URL:
-    "https://api.krishihaat.com/api/payments/callbacks/fail",
-  SSLCOMMERZ_CANCEL_URL:
-    "https://api.krishihaat.com/api/payments/callbacks/cancel",
-  SSLCOMMERZ_IPN_URL:
-    "https://api.krishihaat.com/api/payments/callbacks/ipn",
+  STRIPE_SECRET_KEY: "sk_test_example",
+  STRIPE_WEBHOOK_SECRET: "whsec_example",
   ...overrides,
 });
 
@@ -44,28 +33,31 @@ describe("startup configuration", () => {
     );
   });
 
-  it("accepts a sufficiently long secret and validates production endpoints", () => {
+  it("requires Stripe test credentials in production", () => {
     process.env = productionEnv();
-
     expect(() => validateStartupConfig()).not.toThrow();
 
-    delete process.env.SSLCOMMERZ_QUERY_URL;
+    delete process.env.STRIPE_SECRET_KEY;
     expect(() => validateStartupConfig()).toThrow(
-      "SSLCOMMERZ_QUERY_URL is required in production",
+      "STRIPE_SECRET_KEY is required in production",
+    );
+
+    process.env = productionEnv({ STRIPE_WEBHOOK_SECRET: "" });
+    expect(() => validateStartupConfig()).toThrow(
+      "STRIPE_WEBHOOK_SECRET is required in production",
     );
   });
 
-  it.each([
-    "https://example.com/gwprocess/v4/api.php",
-    "https://sandbox.sslcommerz.com/gwprocess/v4/api.php",
-    "https://securepay.sslcommerz.com.evil.example/gwprocess/v4/api.php",
-    "https://user:password@securepay.sslcommerz.com/gwprocess/v4/api.php",
-    "not-a-url",
-  ])("rejects unapproved production gateway URL %s", (sessionUrl) => {
-    process.env = productionEnv({ SSLCOMMERZ_API_URL: sessionUrl });
+  it("rejects live Stripe keys in all environments", () => {
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: "test",
+      BETTER_AUTH_SECRET: "a".repeat(32),
+      STRIPE_SECRET_KEY: "sk_live_do_not_use",
+    };
 
     expect(() => validateStartupConfig()).toThrow(
-      "SSLCOMMERZ_API_URL must be an HTTPS production session URL",
+      "STRIPE_SECRET_KEY must be a Stripe test-mode secret key",
     );
   });
 
@@ -100,63 +92,19 @@ describe("startup configuration", () => {
     expect(() => validateStartupConfig()).not.toThrow();
   });
 
-  it.each([
-    ["SSLCOMMERZ_SUCCESS_URL", "http://api.krishihaat.com/callback"],
-    ["SSLCOMMERZ_FAIL_URL", "https://localhost/callback"],
-    ["SSLCOMMERZ_CANCEL_URL", "https://10.0.0.5/callback"],
-    ["SSLCOMMERZ_SUCCESS_URL", "https://[::1]/callback"],
-    ["SSLCOMMERZ_FAIL_URL", "https://callback.local/callback"],
-    ["SSLCOMMERZ_IPN_URL", "not-a-url"],
-  ] as const)("rejects invalid production callback %s", (name, value) => {
-    process.env = productionEnv({ [name]: value });
-
-    expect(() => validateStartupConfig()).toThrow(
-      `${name} must be a public HTTPS URL in production`,
-    );
-  });
-
-  it("requires production origins and required SSLCommerz callback URLs", () => {
+  it("requires production origins and permits local development origins", () => {
     process.env = productionEnv({ BETTER_AUTH_URL: "" });
     expect(() => validateStartupConfig()).toThrow(
       "BETTER_AUTH_URL is required in production",
     );
 
-    process.env = productionEnv({ CLIENT_URL: "" });
-    expect(() => validateStartupConfig()).toThrow(
-      "CLIENT_URL is required in production",
-    );
-
-    process.env = productionEnv({ SSLCOMMERZ_CANCEL_URL: "" });
-    expect(() => validateStartupConfig()).toThrow(
-      "SSLCOMMERZ_CANCEL_URL is required in production",
-    );
-  });
-
-  it("allows an unset optional IPN URL in production", () => {
-    const config = productionEnv();
-    delete config.SSLCOMMERZ_IPN_URL;
-    process.env = config;
-
-    expect(() => validateStartupConfig()).not.toThrow();
-  });
-
-  it("preserves local HTTP origins, callbacks, and sandbox settings outside production", () => {
     process.env = {
       ...originalEnv,
       NODE_ENV: "test",
       BETTER_AUTH_SECRET: "a".repeat(32),
       BETTER_AUTH_URL: "http://localhost:5000",
       CLIENT_URL: "http://localhost:3000",
-      SSLCOMMERZ_SUCCESS_URL:
-        "http://localhost:5000/api/payments/callbacks/success",
-      SSLCOMMERZ_FAIL_URL:
-        "http://localhost:5000/api/payments/callbacks/fail",
-      SSLCOMMERZ_CANCEL_URL:
-        "http://localhost:5000/api/payments/callbacks/cancel",
-      SSLCOMMERZ_API_URL:
-        "https://sandbox.sslcommerz.com/gwprocess/v4/api.php",
     };
-
     expect(() => validateStartupConfig()).not.toThrow();
   });
 });

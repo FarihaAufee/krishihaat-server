@@ -1,16 +1,25 @@
+import type Stripe from "stripe";
 import type { AuthenticatedUser } from "../../auth/identity.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  handleCancelCallback,
-  handleFailCallback,
-  handleIpnCallback,
-  handleSuccessCallback,
+  handleStripeWebhookEvent,
   initializePayment,
   listAdminPayments,
   listMyPayments,
 } from "./payment.service.js";
 
-const { paymentModel, orderModel, batchModel, ssl } = vi.hoisted(() => ({
+const {
+  state,
+  paymentModel,
+  orderModel,
+  batchModel,
+  checkoutSessions,
+} = vi.hoisted(() => ({
+  state: {
+    order: {} as Record<string, unknown>,
+    batch: {} as Record<string, unknown>,
+    payment: null as Record<string, unknown> | null,
+  },
   paymentModel: {
     create: vi.fn(),
     find: vi.fn(),
@@ -27,38 +36,19 @@ const { paymentModel, orderModel, batchModel, ssl } = vi.hoisted(() => ({
     findById: vi.fn(),
     findOneAndUpdate: vi.fn(),
   },
-  ssl: {
-    createPaymentSession: vi.fn(),
-    validateSslPayment: vi.fn(),
-    querySslTransactionByTranId: vi.fn(),
+  checkoutSessions: {
+    create: vi.fn(),
   },
 }));
 
-vi.mock("./payment.model.js", () => ({
-  Payment: paymentModel,
-  PAYMENT_STATUSES: ["VALID", "FAILED", "CANCELLED"],
-  PAYMENT_STOCK_STATES: [
-    "pending",
-    "deducted",
-    "insufficient",
-    "not_applicable",
-  ],
-  PAYMENT_ORDER_SYNC_STATES: ["pending", "completed"],
-  PAYMENT_RESOLUTION_OUTCOMES: ["confirmed", "refund_pending"],
+vi.mock("./payment.model.js", () => ({ Payment: paymentModel }));
+vi.mock("../orders/order.model.js", () => ({ Order: orderModel }));
+vi.mock("../batches/batch.model.js", () => ({ Batch: batchModel }));
+vi.mock("../../config/env.js", () => ({
+  getClientOrigins: () => ["http://localhost:3000"],
 }));
-
-vi.mock("../orders/order.model.js", () => ({
-  Order: orderModel,
-}));
-
-vi.mock("../batches/batch.model.js", () => ({
-  Batch: batchModel,
-}));
-
-vi.mock("../../config/sslcommerz.js", () => ({
-  createPaymentSession: ssl.createPaymentSession,
-  validateSslPayment: ssl.validateSslPayment,
-  querySslTransactionByTranId: ssl.querySslTransactionByTranId,
+vi.mock("../../config/stripe.js", () => ({
+  getStripeClient: () => ({ checkout: { sessions: checkoutSessions } }),
 }));
 
 const orderId = "507f1f77bcf86cd799439011";
@@ -68,7 +58,7 @@ const tranId = "KH-TEST-0001";
 const createdAt = new Date();
 
 const buyer: AuthenticatedUser = {
-  id: "user-1",
+  id: "buyer-1",
   role: "user",
   name: "Buyer One",
   email: "buyer@example.com",
@@ -95,59 +85,54 @@ const baseOrder = {
   createdAt,
 };
 
+const baseBatch = {
+  _id: batchId,
+  status: "open",
+  availableKg: 50,
+  appliedOrderIds: [] as string[],
+  restoredOrderIds: [] as string[],
+};
+
 const basePayment = {
   _id: paymentId,
   orderId,
   batchId,
   tranId,
-  valId: "VAL123",
   amount: 1030,
   currency: "BDT",
-  status: "VALID",
-  stockState: "deducted",
-  orderSyncState: "completed",
-  resolutionOutcome: "confirmed",
-  cardType: "Visa",
+  status: "PENDING",
+  stockState: "pending",
+  orderSyncState: "pending",
   buyerEmail: "buyer@example.com",
   operatorEmail: "operator@example.com",
   cropName: "Mango",
   createdAt,
 };
 
-const baseBatch = {
-  _id: batchId,
+const sessionUrl = "https://checkout.stripe.test/session";
+const sessionId = "cs_test_checkout_1";
+const sessionResponse = () => ({
+  id: sessionId,
+  url: sessionUrl,
   status: "open",
-  availableKg: 50,
-  appliedOrderIds: [] as string[],
-};
-
-const validValidation = {
-  status: "VALID",
-  valId: "VAL123",
-  tranId,
-  amount: 1030,
-  currency: "BDT",
-  riskLevel: "0",
-  cardType: "Visa",
-};
-
-const successBody = {
-  val_id: "VAL123",
-  tran_id: tranId,
-  card_type: "Visa",
-};
+  mode: "payment",
+  metadata: {
+    orderId,
+    paymentId,
+    tranId,
+  },
+});
 
 const leanValue = (value: unknown) => ({
   lean: vi.fn().mockResolvedValue(value),
 });
 
-const findValue = (items: unknown[]) => ({
-  sort: vi.fn(() => ({
-    lean: vi.fn().mockResolvedValue(items),
-  })),
+const sortedValue = (value: unknown[]) => ({
+  sort: vi.fn(() => ({ lean: vi.fn().mockResolvedValue(value) })),
 });
 
-const matchesId = (a: unknown, b: unknown) => String(a) === String(b);
+const matchesId = (left: unknown, right: unknown): boolean =>
+  String(left) === String(right);
 
 const createInMemoryState = (
   overrides: {
@@ -156,40 +141,28 @@ const createInMemoryState = (
     payment?: Record<string, unknown> | null;
   } = {},
 ) => {
-  const state: {
-    order: Record<string, unknown>;
-    batch: Record<string, unknown>;
-    payment: Record<string, unknown> | null;
-  } = {
-    order: { ...baseOrder, ...overrides.order },
-    batch: {
-      ...baseBatch,
-      appliedOrderIds: [],
-      restoredOrderIds: [],
-      ...overrides.batch,
-    },
-    payment: overrides.payment ? { ...overrides.payment } : null,
+  state.order = { ...baseOrder, ...overrides.order };
+  state.batch = {
+    ...baseBatch,
+    appliedOrderIds: [],
+    restoredOrderIds: [],
+    ...overrides.batch,
   };
+  state.payment = overrides.payment ? { ...overrides.payment } : null;
 
   orderModel.findById.mockImplementation((id: unknown) =>
     leanValue(matchesId(id, state.order._id) ? { ...state.order } : null),
   );
   orderModel.findOne.mockImplementation((filter: Record<string, unknown>) =>
-    leanValue(
-      filter.tranId === state.order.tranId ? { ...state.order } : null,
-    ),
+    leanValue(filter.tranId === state.order.tranId ? { ...state.order } : null),
   );
   orderModel.findOneAndUpdate.mockImplementation(
     async (
       filter: Record<string, unknown>,
       update: { $set?: Record<string, unknown> },
     ) => {
-      if (!matchesId(filter._id, state.order._id)) {
-        return null;
-      }
-      if (filter.status && filter.status !== state.order.status) {
-        return null;
-      }
+      if (!matchesId(filter._id, state.order._id)) return null;
+      if (filter.status && filter.status !== state.order.status) return null;
       if (
         filter.paymentStatus &&
         filter.paymentStatus !== state.order.paymentStatus
@@ -212,95 +185,51 @@ const createInMemoryState = (
         $addToSet?: Record<string, unknown>;
       },
     ) => {
-      if (!matchesId(filter._id, state.batch._id)) {
-        return leanValue(null);
-      }
+      const applied = state.batch.appliedOrderIds as unknown[];
+      const restored = state.batch.restoredOrderIds as unknown[];
+      if (!matchesId(filter._id, state.batch._id)) return leanValue(null);
       if (filter.status && filter.status !== state.batch.status) {
         return leanValue(null);
       }
-      const minAvailable = (filter.availableKg as { $gte?: number } | undefined)
-        ?.$gte;
-      if (
-        typeof minAvailable === "number" &&
-        (state.batch.availableKg as number) < minAvailable
-      ) {
+      const minimum = (
+        filter.availableKg as { $gte?: number } | undefined
+      )?.$gte;
+      if (typeof minimum === "number" && Number(state.batch.availableKg) < minimum) {
         return leanValue(null);
       }
-      const neOrderId = (
+      const appliedNot = (
         filter.appliedOrderIds as { $ne?: unknown } | undefined
       )?.$ne;
-      const applied = state.batch.appliedOrderIds as unknown[];
-      if (
-        neOrderId !== undefined &&
-        applied.some((id) => matchesId(id, neOrderId))
-      ) {
+      if (appliedNot && applied.some((id) => matchesId(id, appliedNot))) {
         return leanValue(null);
       }
-      const restoredIds = state.batch.restoredOrderIds as unknown[];
-      const neRestoredId = (
+      const restoredNot = (
         filter.restoredOrderIds as { $ne?: unknown } | undefined
       )?.$ne;
-      if (
-        neRestoredId !== undefined &&
-        restoredIds.some((id) => matchesId(id, neRestoredId))
-      ) {
-        return leanValue(null);
-      }
-      if (
-        filter.appliedOrderIds !== undefined &&
-        !neOrderId &&
-        !applied.some((id) => matchesId(id, filter.appliedOrderIds))
-      ) {
+      if (restoredNot && restored.some((id) => matchesId(id, restoredNot))) {
         return leanValue(null);
       }
       if (update.$inc?.availableKg) {
         state.batch.availableKg =
-          (state.batch.availableKg as number) + update.$inc.availableKg;
+          Number(state.batch.availableKg) + update.$inc.availableKg;
       }
-      const pullOrderId = (
-        (update as { $pull?: Record<string, unknown> }).$pull
-          ?.appliedOrderIds
-      );
-      if (pullOrderId !== undefined) {
-        state.batch.appliedOrderIds = applied.filter(
-          (id) => !matchesId(id, pullOrderId),
-        );
-      }
-      if (update.$addToSet?.appliedOrderIds !== undefined) {
-        const nextId = update.$addToSet.appliedOrderIds;
-        if (!applied.some((id) => matchesId(id, nextId))) {
-          applied.push(nextId);
-        }
-      }
-      if (update.$addToSet?.restoredOrderIds !== undefined) {
-        const nextId = update.$addToSet.restoredOrderIds;
-        if (!restoredIds.some((id) => matchesId(id, nextId))) {
-          restoredIds.push(nextId);
-        }
+      const nextId = update.$addToSet?.appliedOrderIds;
+      if (nextId && !applied.some((id) => matchesId(id, nextId))) {
+        applied.push(nextId);
       }
       return leanValue({ ...state.batch });
     },
   );
 
-  paymentModel.findOne.mockImplementation((filter: Record<string, unknown>) => {
-    if (!state.payment) {
-      return leanValue(null);
-    }
-    if (
-      "valId" in filter &&
-      !("orderId" in filter) &&
-      filter.valId === state.payment.valId
-    ) {
-      return leanValue({ ...state.payment });
-    }
-    if (
-      matchesId(filter.orderId, state.payment.orderId) &&
-      filter.tranId === state.payment.tranId
-    ) {
-      return leanValue({ ...state.payment });
-    }
-    return leanValue(null);
-  });
+  paymentModel.findOne.mockImplementation((filter: Record<string, unknown>) =>
+    leanValue(
+      state.payment &&
+        matchesId(filter.orderId, state.payment.orderId) &&
+        filter.tranId === state.payment.tranId
+        ? { ...state.payment }
+        : null,
+    ),
+  );
   paymentModel.findById.mockImplementation((id: unknown) =>
     leanValue(
       state.payment && matchesId(id, state.payment._id)
@@ -311,9 +240,9 @@ const createInMemoryState = (
   paymentModel.create.mockImplementation(
     async (document: Record<string, unknown>) => {
       if (state.payment) {
-        const err = new Error("duplicate key") as Error & { code: number };
-        err.code = 11000;
-        throw err;
+        const duplicate = new Error("duplicate key") as Error & { code: number };
+        duplicate.code = 11000;
+        throw duplicate;
       }
       state.payment = { _id: paymentId, ...document };
       return { ...state.payment };
@@ -327,10 +256,29 @@ const createInMemoryState = (
       if (!state.payment || !matchesId(filter._id, state.payment._id)) {
         return leanValue(null);
       }
+      if (filter.status && filter.status !== state.payment.status) {
+        return leanValue(null);
+      }
+      const sessionIdFilter = filter.stripeSessionId as
+        | { $exists?: boolean }
+        | string
+        | undefined;
+      if (
+        typeof sessionIdFilter === "object" &&
+        sessionIdFilter.$exists === false &&
+        state.payment.stripeSessionId !== undefined
+      ) {
+        return leanValue(null);
+      }
+      if (
+        typeof sessionIdFilter === "string" &&
+        sessionIdFilter !== state.payment.stripeSessionId
+      ) {
+        return leanValue(null);
+      }
       const stockFilter = filter.stockState as { $nin?: string[] } | undefined;
       if (
-        stockFilter?.$nin &&
-        stockFilter.$nin.includes(String(state.payment.stockState ?? ""))
+        stockFilter?.$nin?.includes(String(state.payment.stockState ?? ""))
       ) {
         return leanValue(null);
       }
@@ -338,43 +286,65 @@ const createInMemoryState = (
       if (syncFilter?.$ne && state.payment.orderSyncState === syncFilter.$ne) {
         return leanValue(null);
       }
-      if (filter.resolutionOutcome) {
-        const resolutionFilter = filter.resolutionOutcome as
-          | { $ne?: string }
-          | string;
-        if (
-          typeof resolutionFilter === "object" &&
-          "$ne" in resolutionFilter
-            ? state.payment.resolutionOutcome === resolutionFilter.$ne
-            : state.payment.resolutionOutcome !== resolutionFilter
-        ) {
-          return leanValue(null);
-        }
+      const outcomeFilter = filter.resolutionOutcome as
+        | { $ne?: string }
+        | string
+        | undefined;
+      if (
+        typeof outcomeFilter === "string" &&
+        state.payment.resolutionOutcome !== outcomeFilter
+      ) {
+        return leanValue(null);
+      }
+      if (
+        outcomeFilter &&
+        typeof outcomeFilter === "object" &&
+        "$ne" in outcomeFilter &&
+        state.payment.resolutionOutcome === outcomeFilter.$ne
+      ) {
+        return leanValue(null);
       }
       Object.assign(state.payment, update.$set ?? {});
       return leanValue({ ...state.payment });
     },
   );
+  paymentModel.find.mockReturnValue(sortedValue([]));
 
-  return state;
+  return { order: state.order, batch: state.batch };
 };
 
-describe("payment service", () => {
+const stripeEvent = (
+  type: string,
+  overrides: Record<string, unknown> = {},
+  livemode = false,
+): Stripe.Event =>
+  ({
+    id: "evt_test_1",
+    type,
+    livemode,
+    data: {
+      object: {
+        id: sessionId,
+        mode: "payment",
+        payment_status: "paid",
+        status: "complete",
+        amount_total: 103000,
+        currency: "bdt",
+        payment_intent: "pi_test_1",
+        metadata: { orderId, paymentId, tranId },
+        ...overrides,
+      },
+    },
+  }) as Stripe.Event;
+
+describe("Stripe payment service", () => {
   const originalExpiryMinutes = process.env.PENDING_ORDER_EXPIRY_MINUTES;
 
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.PENDING_ORDER_EXPIRY_MINUTES = "30";
     createInMemoryState();
-    paymentModel.find.mockReturnValue(findValue([]));
-    ssl.createPaymentSession.mockResolvedValue({
-      gatewayUrl: "https://sandbox.sslcommerz.com/pay",
-    });
-    ssl.validateSslPayment.mockResolvedValue(validValidation);
-    ssl.querySslTransactionByTranId.mockResolvedValue({
-      connected: true,
-      transactions: [],
-    });
+    checkoutSessions.create.mockResolvedValue(sessionResponse());
   });
 
   afterEach(() => {
@@ -385,340 +355,207 @@ describe("payment service", () => {
     }
   });
 
-  it("uses stored order amount and tranId for session initialization", async () => {
+  it("uses stored order data and a stable Stripe idempotency key", async () => {
     const result = await initializePayment({ orderId }, buyer);
 
-    expect(ssl.createPaymentSession).toHaveBeenCalledWith(
+    expect(checkoutSessions.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        tranId,
-        amount: 1030,
-        currency: "BDT",
-        customerEmail: "buyer@example.com",
+        mode: "payment",
+        customer_email: "buyer@example.com",
+        client_reference_id: tranId,
+        metadata: { orderId, paymentId, tranId },
+        line_items: [
+          expect.objectContaining({
+            quantity: 1,
+            price_data: expect.objectContaining({
+              currency: "bdt",
+              unit_amount: 103000,
+            }),
+          }),
+        ],
       }),
+      { idempotencyKey: `checkout-${tranId}` },
     );
-    expect(result).toEqual({
-      gatewayUrl: "https://sandbox.sslcommerz.com/pay",
-      tranId,
-      orderId,
+    expect(state.payment).toMatchObject({
+      amount: 1030,
+      status: "PENDING",
+      stripeSessionId: sessionId,
     });
+    expect(result).toEqual({ gatewayUrl: sessionUrl, tranId, orderId });
   });
 
-  it("rejects payment initialization when the batch is cancelled", async () => {
-    createInMemoryState({ batch: { status: "cancelled" } });
+  it("allows an operator to use buyer payment APIs", async () => {
+    await expect(
+      initializePayment({ orderId }, { ...buyer, role: "operator" }),
+    ).resolves.toMatchObject({ gatewayUrl: sessionUrl });
+    expect(checkoutSessions.create).toHaveBeenCalledWith(
+      expect.objectContaining({ customer_email: "buyer@example.com" }),
+      { idempotencyKey: `checkout-${tranId}` },
+    );
+  });
 
+  it("rejects client-supplied prices and refuses a cancelled batch", async () => {
+    await expect(
+      initializePayment({ orderId, amount: 1 }, buyer),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(checkoutSessions.create).not.toHaveBeenCalled();
+
+    createInMemoryState({ batch: { status: "cancelled" } });
     await expect(initializePayment({ orderId }, buyer)).rejects.toMatchObject({
       status: 409,
       code: "BATCH_NOT_OPEN",
     });
-    expect(ssl.createPaymentSession).not.toHaveBeenCalled();
   });
 
-  it("expires an overdue order before creating a gateway session", async () => {
-    const state = createInMemoryState({
-      order: { createdAt: new Date(Date.now() - 31 * 60_000) },
-    });
+  it("retries Stripe session creation after a crash using the persisted pending payment", async () => {
+    checkoutSessions.create
+      .mockRejectedValueOnce(new Error("network timeout"))
+      .mockResolvedValueOnce(sessionResponse());
 
     await expect(initializePayment({ orderId }, buyer)).rejects.toMatchObject({
-      status: 409,
-      code: "ORDER_EXPIRED",
+      code: "STRIPE_SESSION_UNAVAILABLE",
     });
+    expect(state.payment).toMatchObject({ status: "PENDING" });
 
-    expect(state.order.status).toBe("failed");
-    expect(ssl.createPaymentSession).not.toHaveBeenCalled();
+    await expect(initializePayment({ orderId }, buyer)).resolves.toMatchObject({
+      gatewayUrl: sessionUrl,
+    });
+    expect(paymentModel.create).toHaveBeenCalledTimes(1);
+    expect(checkoutSessions.create).toHaveBeenCalledTimes(2);
   });
 
-  it("rechecks the expiry cutoff after gateway session creation", async () => {
-    const state = createInMemoryState();
-    ssl.createPaymentSession.mockImplementation(async () => {
-      state.order.createdAt = new Date(Date.now() - 31 * 60_000);
-      return { gatewayUrl: "https://sandbox.sslcommerz.com/pay" };
-    });
+  it("deducts stock only for a matching paid Stripe webhook", async () => {
+    createInMemoryState({ payment: { ...basePayment, stripeSessionId: sessionId } });
 
-    await expect(initializePayment({ orderId }, buyer)).rejects.toMatchObject({
-      status: 409,
-      code: "ORDER_EXPIRED",
-    });
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed"),
+    );
 
-    expect(state.order.status).toBe("failed");
-  });
-
-  it("records a verified overdue payment for refund without confirming or deducting stock", async () => {
-    const state = createInMemoryState({
-      order: { createdAt: new Date(Date.now() - 31 * 60_000) },
-    });
-
-    const result = await handleSuccessCallback(successBody);
-
-    expect(result).toMatchObject({
-      outcome: "refund_pending",
-      verified: true,
-      valid: true,
-      stockDeducted: false,
-    });
-    expect(state.payment).toMatchObject({
-      status: "VALID",
-      resolutionOutcome: "refund_pending",
-      orderSyncState: "completed",
-    });
-    expect(state.order).toMatchObject({
-      status: "cancelled",
-      paymentStatus: "refund_pending",
-    });
-    expect(state.batch.availableKg).toBe(50);
-  });
-
-  it("validates SSL data, applies durable batch marker, and confirms order", async () => {
-    const state = createInMemoryState();
-
-    const result = await handleSuccessCallback(successBody);
-
-    expect(ssl.validateSslPayment).toHaveBeenCalledWith("VAL123");
-    expect(state.batch.availableKg).toBe(40);
-    expect(state.batch.appliedOrderIds).toEqual([orderId]);
-    expect(state.payment).toMatchObject({
-      status: "VALID",
-      valId: "VAL123",
-      stockState: "deducted",
-      orderSyncState: "completed",
-      resolutionOutcome: "confirmed",
+    expect(state.batch).toMatchObject({
+      availableKg: 40,
+      appliedOrderIds: [orderId],
     });
     expect(state.order).toMatchObject({
       status: "confirmed",
       paymentStatus: "paid",
     });
-    expect(result).toMatchObject({
-      outcome: "confirmed",
-      duplicate: false,
-      verified: true,
-      valid: true,
-      stockDeducted: true,
+    expect(state.payment).toMatchObject({
+      status: "VALID",
+      stripePaymentIntentId: "pi_test_1",
+      stockState: "deducted",
+      orderSyncState: "completed",
+      resolutionOutcome: "confirmed",
     });
   });
 
-  it("rejects high-risk (risk_level=1) and empty val_id validation responses", async () => {
-    const state = createInMemoryState();
+  it("ignores mismatched amount, order metadata, or Checkout Session id", async () => {
+    createInMemoryState({ payment: { ...basePayment, stripeSessionId: sessionId } });
 
-    ssl.validateSslPayment.mockResolvedValue({
-      ...validValidation,
-      riskLevel: "1",
-    });
-    const risky = await handleSuccessCallback(successBody);
-    expect(risky).toMatchObject({
-      payment: null,
-      outcome: "unverified",
-      verified: false,
-    });
-    expect(state.order).toMatchObject({ status: "pending", paymentStatus: "unpaid" });
-
-    ssl.validateSslPayment.mockResolvedValue({
-      ...validValidation,
-      valId: "",
-    });
-    const missingValId = await handleSuccessCallback(successBody);
-    expect(missingValId).toMatchObject({
-      payment: null,
-      outcome: "unverified",
-      verified: false,
-    });
-    expect(state.payment).toBeNull();
-  });
-
-  it("returns 409 VAL_ID_CONFLICT instead of 404 when valId belongs to another order", async () => {
-    createInMemoryState();
-    paymentModel.create.mockRejectedValue({
-      code: 11000,
-      keyPattern: { valId: 1 },
-      keyValue: { valId: "VAL123" },
-    });
-
-    await expect(handleSuccessCallback(successBody)).rejects.toMatchObject({
-      status: 409,
-      code: "VAL_ID_CONFLICT",
-    });
-  });
-
-  it("never leaves paid order stuck unpaid when batch cancel flips order right before confirm", async () => {
-    const state = createInMemoryState();
-    let firstOrderUpdate = true;
-
-    orderModel.findOneAndUpdate.mockImplementation(
-      async (
-        filter: Record<string, unknown>,
-        update: { $set?: Record<string, unknown> },
-      ) => {
-        if (firstOrderUpdate && filter.status === "pending") {
-          firstOrderUpdate = false;
-          // Simulate concurrent batch cancellation flipping batch and pending order.
-          state.batch.status = "cancelled";
-          state.order.status = "cancelled";
-          state.order.paymentStatus = "unpaid";
-          return null;
-        }
-        if (!matchesId(filter._id, state.order._id)) {
-          return null;
-        }
-        if (filter.status && filter.status !== state.order.status) {
-          return null;
-        }
-        if (
-          filter.paymentStatus &&
-          filter.paymentStatus !== state.order.paymentStatus
-        ) {
-          return null;
-        }
-        Object.assign(state.order, update.$set ?? {});
-        return { ...state.order };
-      },
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed", { amount_total: 100 }),
+    );
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed", {
+        metadata: { orderId, paymentId, tranId: "another-order" },
+      }),
+    );
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed", { id: "cs_test_other" }),
+    );
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed", { id: "cs_live_not_test" }),
+    );
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed", {}, true),
     );
 
-    const result = await handleSuccessCallback(successBody);
+    expect(state.batch.availableKg).toBe(50);
+    expect(state.order.paymentStatus).toBe("unpaid");
+    expect(state.payment.status).toBe("PENDING");
+  });
 
-    expect(state.order).toMatchObject({
-      status: "cancelled",
-      paymentStatus: "refund_pending",
-    });
+  it("does not finalize an unpaid completed event and only deducts once on duplicate paid events", async () => {
+    createInMemoryState({ payment: { ...basePayment, stripeSessionId: sessionId } });
+
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.completed", { payment_status: "unpaid" }),
+    );
+    expect(state.batch.availableKg).toBe(50);
+
+    await Promise.all([
+      handleStripeWebhookEvent(stripeEvent("checkout.session.completed")),
+      handleStripeWebhookEvent(stripeEvent("checkout.session.completed")),
+      handleStripeWebhookEvent(
+        stripeEvent("checkout.session.async_payment_succeeded"),
+      ),
+    ]);
+
+    expect(state.batch.availableKg).toBe(40);
+    expect(state.batch.appliedOrderIds).toEqual([orderId]);
     expect(state.payment).toMatchObject({
       status: "VALID",
       stockState: "deducted",
       orderSyncState: "completed",
-      resolutionOutcome: "refund_pending",
-    });
-    expect(result).toMatchObject({
-      outcome: "refund_pending",
-      valid: true,
-      stockDeducted: true,
     });
   });
 
-  it("upgrades confirmed order to refund_pending when batch cancels during confirm", async () => {
-    const state = createInMemoryState();
-    let confirmedOnce = false;
-
-    orderModel.findOneAndUpdate.mockImplementation(
-      async (
-        filter: Record<string, unknown>,
-        update: { $set?: Record<string, unknown> },
-      ) => {
-        if (!matchesId(filter._id, state.order._id)) {
-          return null;
-        }
-        if (filter.status && filter.status !== state.order.status) {
-          return null;
-        }
-        if (
-          filter.paymentStatus &&
-          filter.paymentStatus !== state.order.paymentStatus
-        ) {
-          return null;
-        }
-        Object.assign(state.order, update.$set ?? {});
-        if (!confirmedOnce && state.order.status === "confirmed") {
-          confirmedOnce = true;
-          // Batch cancelled right after markOrderConfirmed succeeded.
-          state.batch.status = "cancelled";
-        }
-        return { ...state.order };
-      },
+  it("recovers terminal webhook processing and never deducts stock for expired sessions", async () => {
+    createInMemoryState({ payment: { ...basePayment, stripeSessionId: sessionId } });
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.expired", {
+        status: "expired",
+        payment_status: "unpaid",
+      }),
+    );
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.expired", {
+        status: "expired",
+        payment_status: "unpaid",
+      }),
     );
 
-    const result = await handleSuccessCallback(successBody);
-
-    expect(state.order).toMatchObject({
-      status: "cancelled",
-      paymentStatus: "refund_pending",
-    });
     expect(state.payment).toMatchObject({
-      status: "VALID",
-      resolutionOutcome: "refund_pending",
+      status: "CANCELLED",
+      stockState: "not_applicable",
       orderSyncState: "completed",
     });
-    expect(result).toMatchObject({
-      outcome: "refund_pending",
-      stockDeducted: true,
+    expect(state.order).toMatchObject({
+      status: "cancelled",
+      paymentStatus: "unpaid",
     });
-  });
-
-  it("returns refund_pending on duplicate callback after post-deduction batch cancel", async () => {
-    createInMemoryState({
-      order: { status: "cancelled", paymentStatus: "refund_pending" },
-      batch: { status: "cancelled", availableKg: 40, appliedOrderIds: [orderId] },
-      payment: {
-        ...basePayment,
-        stockState: "deducted",
-        orderSyncState: "completed",
-        resolutionOutcome: "refund_pending",
-      },
-    });
-
-    const result = await handleSuccessCallback(successBody);
-    expect(result).toMatchObject({
-      outcome: "refund_pending",
-      duplicate: true,
-      stockDeducted: true,
-    });
-
-    // Legacy completed doc missing resolutionOutcome falls back to order state.
-    createInMemoryState({
-      order: { status: "cancelled", paymentStatus: "refund_pending" },
-      batch: { status: "cancelled", availableKg: 40, appliedOrderIds: [orderId] },
-      payment: {
-        ...basePayment,
-        stockState: "deducted",
-        orderSyncState: "completed",
-        resolutionOutcome: undefined,
-      },
-    });
-
-    const legacyResult = await handleSuccessCallback(successBody);
-    expect(legacyResult).toMatchObject({
-      outcome: "refund_pending",
-      duplicate: true,
-      stockDeducted: true,
-    });
-  });
-
-  it("reconciles a completed payment against persisted batch cancellation state", async () => {
-    const state = createInMemoryState({
-      order: { status: "cancelled", paymentStatus: "refund_pending" },
-      batch: {
-        status: "cancelled",
-        availableKg: 40,
-        appliedOrderIds: [orderId],
-      },
-      payment: {
-        ...basePayment,
-        stockState: "deducted",
-        orderSyncState: "completed",
-        resolutionOutcome: "confirmed",
-      },
-    });
-
-    const result = await handleSuccessCallback(successBody);
-
-    expect(result).toMatchObject({
-      outcome: "refund_pending",
-      duplicate: true,
-      stockDeducted: true,
-    });
-    expect(state.batch).toMatchObject({
-      availableKg: 50,
-      appliedOrderIds: [],
-      restoredOrderIds: [orderId],
-    });
-    expect(state.payment?.resolutionOutcome).toBe("refund_pending");
-  });
-
-  it("does not deduct stock for an already-cancelled order on an open batch", async () => {
-    const state = createInMemoryState({
-      order: { status: "cancelled", paymentStatus: "unpaid" },
-      batch: { status: "open", availableKg: 50, appliedOrderIds: [] },
-    });
-
-    const result = await handleSuccessCallback(successBody);
-
-    expect(batchModel.findOneAndUpdate).not.toHaveBeenCalled();
     expect(state.batch.availableKg).toBe(50);
-    expect(state.batch.appliedOrderIds).toEqual([]);
+  });
+
+  it("marks an asynchronously failed Checkout Session without changing stock", async () => {
+    createInMemoryState({ payment: { ...basePayment, stripeSessionId: sessionId } });
+
+    await handleStripeWebhookEvent(
+      stripeEvent("checkout.session.async_payment_failed", {
+        payment_status: "unpaid",
+      }),
+    );
+
+    expect(state.payment).toMatchObject({
+      status: "FAILED",
+      stockState: "not_applicable",
+      orderSyncState: "completed",
+    });
+    expect(state.order).toMatchObject({
+      status: "failed",
+      paymentStatus: "unpaid",
+    });
+    expect(state.batch.availableKg).toBe(50);
+  });
+
+  it("does not oversell when stock is no longer sufficient after verified payment", async () => {
+    createInMemoryState({
+      batch: { availableKg: 5 },
+      payment: { ...basePayment, stripeSessionId: sessionId },
+    });
+
+    await handleStripeWebhookEvent(stripeEvent("checkout.session.completed"));
+
+    expect(state.batch.availableKg).toBe(5);
     expect(state.order).toMatchObject({
       status: "cancelled",
       paymentStatus: "refund_pending",
@@ -727,303 +564,55 @@ describe("payment service", () => {
       status: "VALID",
       stockState: "insufficient",
       resolutionOutcome: "refund_pending",
-    });
-    expect(result).toMatchObject({
-      outcome: "refund_pending",
-      stockDeducted: false,
-    });
-  });
-
-  it("throws 409 PAYMENT_STATE_CONFLICT if payment disappears during concurrent update", async () => {
-    createInMemoryState({
-      payment: {
-        ...basePayment,
-        stockState: "pending",
-        orderSyncState: "pending",
-      },
-    });
-    paymentModel.findOneAndUpdate.mockReturnValue(leanValue(null));
-    paymentModel.findById.mockReturnValue(leanValue(null));
-
-    await expect(handleSuccessCallback(successBody)).rejects.toMatchObject({
-      status: 409,
-      code: "PAYMENT_STATE_CONFLICT",
-    });
-  });
-
-  it("heals legacy VALID payments without double-deduction even if stockState defaulted to pending", async () => {
-    const state = createInMemoryState({
-      order: { status: "confirmed", paymentStatus: "paid" },
-      batch: { availableKg: 40, appliedOrderIds: [] },
-      payment: {
-        ...basePayment,
-        stockState: "pending",
-        orderSyncState: "pending",
-        resolutionOutcome: undefined,
-      },
-    });
-
-    const result = await handleSuccessCallback(successBody);
-
-    expect(batchModel.findOneAndUpdate).not.toHaveBeenCalled();
-    expect(state.batch.availableKg).toBe(40);
-    expect(state.payment).toMatchObject({
-      stockState: "deducted",
       orderSyncState: "completed",
-      resolutionOutcome: "confirmed",
-    });
-    expect(result).toMatchObject({
-      outcome: "confirmed",
-      stockDeducted: true,
     });
   });
 
-  it("throws 502 on IPN when query API fails or APIConnect is not DONE", async () => {
-    const state = createInMemoryState();
-    ssl.querySslTransactionByTranId.mockRejectedValue(new Error("timeout"));
-
-    await expect(
-      handleIpnCallback({ tran_id: tranId, status: "FAILED" }),
-    ).rejects.toMatchObject({
-      status: 502,
-      code: "SSL_QUERY_UNAVAILABLE",
-    });
-    expect(state.order).toMatchObject({ status: "pending", paymentStatus: "unpaid" });
-
-    ssl.querySslTransactionByTranId.mockResolvedValue({
-      connected: false,
-      transactions: [],
+  it("leaves stock untouched and records refund resolution for a paid expired order", async () => {
+    createInMemoryState({
+      order: { createdAt: new Date(Date.now() - 31 * 60_000) },
+      payment: { ...basePayment, stripeSessionId: sessionId },
     });
 
-    await expect(
-      handleIpnCallback({ tran_id: tranId, status: "CANCELLED" }),
-    ).rejects.toMatchObject({
-      status: 502,
-      code: "SSL_QUERY_UNAVAILABLE",
+    await handleStripeWebhookEvent(stripeEvent("checkout.session.completed"));
+
+    expect(state.batch.availableKg).toBe(50);
+    expect(state.order).toMatchObject({
+      status: "cancelled",
+      paymentStatus: "refund_pending",
+    });
+    expect(state.payment).toMatchObject({
+      status: "VALID",
+      stockState: "insufficient",
+      resolutionOutcome: "refund_pending",
+      orderSyncState: "completed",
     });
   });
 
-  it("falls through to query API when FAILED IPN includes a non-valid val_id", async () => {
-    const state = createInMemoryState();
-    ssl.validateSslPayment.mockResolvedValue({
-      ...validValidation,
-      status: "INVALID_TRANSACTION",
-    });
-    ssl.querySslTransactionByTranId.mockResolvedValue({
-      connected: true,
-      transactions: [
-        { status: "FAILED", tranId, amount: 1030, currency: "BDT" },
-      ],
-    });
-
-    const result = await handleIpnCallback({
-      tran_id: tranId,
-      val_id: "ATTEMPT-VAL",
-      status: "FAILED",
-    });
-
-    expect(result).toMatchObject({
-      outcome: "failed",
-      verified: true,
-      valid: false,
-    });
-    expect(state.order).toMatchObject({ status: "failed", paymentStatus: "unpaid" });
-  });
-
-  it("blocks FAILED/CANCELLED when query API contains an unverified VALID candidate", async () => {
-    const state = createInMemoryState();
-    ssl.querySslTransactionByTranId.mockResolvedValue({
-      connected: true,
-      transactions: [
-        { status: "VALID", tranId, amount: 1030, currency: "BDT" },
-        { status: "FAILED", tranId, amount: 1030, currency: "BDT" },
-      ],
-    });
-
-    const result = await handleFailCallback({ tran_id: tranId });
-
-    expect(result).toMatchObject({
-      payment: null,
-      outcome: "unverified",
-      verified: false,
-    });
-    expect(state.order).toMatchObject({ status: "pending", paymentStatus: "unpaid" });
-  });
-
-  it("flags mismatched val_id on duplicate IPN while still completing recovery", async () => {
-    const state = createInMemoryState({
+  it("recovers a verified payment after a crash between payment and order synchronization", async () => {
+    createInMemoryState({
+      order: { status: "confirmed", paymentStatus: "paid" },
+      batch: { availableKg: 40, appliedOrderIds: [orderId] },
       payment: {
         ...basePayment,
-        valId: "REAL-VAL",
+        status: "VALID",
+        stripeSessionId: sessionId,
         stockState: "deducted",
         orderSyncState: "pending",
       },
     });
 
-    const result = await handleIpnCallback({
-      tran_id: tranId,
-      val_id: "OTHER-VAL",
-      status: "VALID",
-    });
-
-    expect(state.payment?.orderSyncState).toBe("completed");
-    expect(state.order).toMatchObject({
-      status: "confirmed",
-      paymentStatus: "paid",
-    });
-    expect(result).toMatchObject({
-      outcome: "confirmed",
-      duplicate: true,
-      verified: false,
-    });
-  });
-
-  it("deducts stock exactly once across concurrent success and IPN callbacks", async () => {
-    const state = createInMemoryState();
-
-    const results = await Promise.all([
-      handleSuccessCallback(successBody),
-      handleIpnCallback({ ...successBody, status: "VALID" }),
-      handleSuccessCallback(successBody),
-    ]);
+    await handleStripeWebhookEvent(stripeEvent("checkout.session.completed"));
 
     expect(state.batch.availableKg).toBe(40);
-    expect(state.batch.appliedOrderIds).toEqual([orderId]);
-    expect(state.order).toMatchObject({
-      status: "confirmed",
-      paymentStatus: "paid",
-    });
     expect(state.payment).toMatchObject({
       status: "VALID",
       stockState: "deducted",
       orderSyncState: "completed",
-      resolutionOutcome: "confirmed",
-    });
-    expect(results.every((r) => r.outcome === "confirmed")).toBe(true);
-    expect(results.filter((r) => !r.duplicate)).toHaveLength(1);
-  });
-
-  it.each([
-    ["expiry", "failed"],
-    ["buyer cancellation", "cancelled"],
-  ])("restores deducted stock exactly once when %s wins before order confirmation", async (
-    _race,
-    winningStatus,
-  ) => {
-    const state = createInMemoryState();
-    orderModel.findOneAndUpdate.mockImplementation(
-      async (
-        filter: Record<string, unknown>,
-        update: { $set?: Record<string, unknown> },
-      ) => {
-        if (update.$set?.status === "confirmed") {
-          state.order.status = winningStatus;
-          state.order.paymentStatus = "unpaid";
-          return null;
-        }
-        if (
-          !matchesId(filter._id, state.order._id) ||
-          (filter.paymentStatus &&
-            filter.paymentStatus !== state.order.paymentStatus)
-        ) {
-          return null;
-        }
-        Object.assign(state.order, update.$set ?? {});
-        return { ...state.order };
-      },
-    );
-
-    const result = await handleSuccessCallback(successBody);
-
-    expect(result.outcome).toBe("refund_pending");
-    expect(state.order).toMatchObject({
-      status: "cancelled",
-      paymentStatus: "refund_pending",
-    });
-    expect(state.batch).toMatchObject({
-      availableKg: 50,
-      appliedOrderIds: [],
-      restoredOrderIds: [orderId],
-    });
-    expect(state.payment).toMatchObject({
-      status: "VALID",
-      stockState: "deducted",
-      resolutionOutcome: "refund_pending",
     });
   });
 
-  it("ignores unverified fail/cancel and reconciles spoofed fail when payment is VALID", async () => {
-    const unverifiedState = createInMemoryState();
-    const failResult = await handleFailCallback({ tran_id: tranId });
-    expect(failResult).toMatchObject({
-      payment: null,
-      outcome: "unverified",
-      verified: false,
-    });
-    expect(unverifiedState.order.status).toBe("pending");
-
-    const cancelState = createInMemoryState();
-    ssl.querySslTransactionByTranId.mockRejectedValueOnce(new Error("timeout"));
-    const cancelResult = await handleCancelCallback({ tran_id: tranId });
-    expect(cancelResult).toMatchObject({
-      payment: null,
-      outcome: "unverified",
-      verified: false,
-    });
-    expect(cancelState.order.status).toBe("pending");
-
-    const spoofedState = createInMemoryState();
-    ssl.querySslTransactionByTranId.mockResolvedValue({
-      connected: true,
-      transactions: [
-        {
-          status: "VALID",
-          valId: "VAL123",
-          tranId,
-          amount: 1030,
-          currency: "BDT",
-        },
-      ],
-    });
-    const reconciled = await handleFailCallback({ tran_id: tranId });
-    expect(reconciled).toMatchObject({
-      outcome: "confirmed",
-      verified: true,
-      valid: true,
-      stockDeducted: true,
-    });
-    expect(spoofedState.batch.availableKg).toBe(40);
-    expect(spoofedState.order).toMatchObject({
-      status: "confirmed",
-      paymentStatus: "paid",
-    });
-  });
-
-  it("recovers crash after CANCELLED payment insert before order sync", async () => {
-    const cancelState = createInMemoryState({
-      payment: {
-        ...basePayment,
-        valId: undefined,
-        status: "CANCELLED",
-        stockState: "not_applicable",
-        orderSyncState: "pending",
-      },
-    });
-
-    const recoveredCancel = await handleCancelCallback({ tran_id: tranId });
-    expect(recoveredCancel).toMatchObject({
-      outcome: "cancelled",
-      duplicate: true,
-      recovered: true,
-    });
-    expect(cancelState.order).toMatchObject({
-      status: "cancelled",
-      paymentStatus: "unpaid",
-    });
-    expect(cancelState.payment?.orderSyncState).toBe("completed");
-  });
-
-  it("filters buyer history by JWT email and admin listing is unrestricted", async () => {
+  it("filters buyer history by authenticated email", async () => {
     await listMyPayments(buyer);
     expect(paymentModel.find).toHaveBeenCalledWith({
       buyerEmail: "buyer@example.com",

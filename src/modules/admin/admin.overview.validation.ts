@@ -100,7 +100,7 @@ export const normalizeBatchStatus = (value: unknown): BatchStatus | null =>
     ? (value as BatchStatus)
     : null;
 
-export const normalizeGatewayPaymentStatus = (
+export const normalizePaymentStatus = (
   value: unknown,
 ): (typeof PAYMENT_STATUSES)[number] | null =>
   typeof value === "string" &&

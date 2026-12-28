@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { AuthenticatedUser } from "../../auth/identity.js";
+import { hasRoleCapability } from "../../auth/roles.js";
 import { Batch, type BatchDocument } from "../batches/batch.model.js";
 import { OrderError } from "./order.errors.js";
 import {
@@ -54,7 +55,7 @@ function batchNotFound(): never {
 }
 
 function requireBuyerIdentity(user: AuthenticatedUser): UserIdentity {
-  if (user.role !== "user") {
+  if (!hasRoleCapability(user.role, "user")) {
     throw new OrderError(403, "Only buyers can create orders", "BUYER_ONLY");
   }
 
@@ -73,7 +74,7 @@ function requireBuyerIdentity(user: AuthenticatedUser): UserIdentity {
 }
 
 function requireBuyerEmail(user: AuthenticatedUser): string {
-  if (user.role !== "user") {
+  if (!hasRoleCapability(user.role, "user")) {
     throw new OrderError(403, "Only buyers can access orders", "BUYER_ONLY");
   }
 
@@ -91,7 +92,7 @@ function requireBuyerEmail(user: AuthenticatedUser): string {
 }
 
 function requireOperatorIdentity(user: AuthenticatedUser): UserIdentity {
-  if (user.role !== "operator" || !user.isVerified) {
+  if (!hasRoleCapability(user.role, "operator") || !user.isVerified) {
     throw new OrderError(
       403,
       "A verified operator account is required",
@@ -317,31 +318,27 @@ export const getOrderById = async (
     return toOrderResponse(order);
   }
 
-  if (user.role === "operator") {
-    const operator = requireOperatorIdentity(user);
-
-    if (order.operatorEmail.trim().toLowerCase() !== operator.email) {
-      throw new OrderError(
-        403,
-        "You do not own this order's batch",
-        "NOT_ORDER_BATCH_OWNER",
-      );
+  if (hasRoleCapability(user.role, "user")) {
+    const buyerEmail = requireBuyerEmail(user);
+    if (order.buyerEmail.trim().toLowerCase() === buyerEmail) {
+      return toOrderResponse(order);
     }
-
-    return toOrderResponse(order);
   }
 
-  const buyer = requireBuyerIdentity(user);
+  if (hasRoleCapability(user.role, "operator")) {
+    const operator = requireOperatorIdentity(user);
+    if (order.operatorEmail.trim().toLowerCase() === operator.email) {
+      return toOrderResponse(order);
+    }
 
-  if (order.buyerEmail.trim().toLowerCase() !== buyer.email) {
     throw new OrderError(
       403,
-      "You do not own this order",
-      "NOT_ORDER_OWNER",
+      "You do not own this order's batch",
+      "NOT_ORDER_BATCH_OWNER",
     );
   }
 
-  return toOrderResponse(order);
+  throw new OrderError(403, "You do not own this order", "NOT_ORDER_OWNER");
 };
 
 export const cancelOrder = async (

@@ -1,11 +1,8 @@
 import type { AuthenticatedUser } from "../../auth/identity.js";
-import {
-  createPaymentSession,
-  querySslTransactionByTranId,
-  validateSslPayment,
-  type SslTransactionRecord,
-  type SslValidationResult,
-} from "../../config/sslcommerz.js";
+import type Stripe from "stripe";
+import { hasRoleCapability } from "../../auth/roles.js";
+import { getClientOrigins } from "../../config/env.js";
+import { getStripeClient } from "../../config/stripe.js";
 import { Batch, type BatchDocument } from "../batches/batch.model.js";
 import { Order, type OrderDocument } from "../orders/order.model.js";
 import {
@@ -22,13 +19,7 @@ import {
   type PaymentStockState,
 } from "./payment.model.js";
 import {
-  parseFailureCallback,
   parseInitializePaymentInput,
-  parseIpnCallback,
-  parseSuccessCallback,
-  type FailureCallbackInput,
-  type IpnCallbackInput,
-  type SuccessCallbackInput,
 } from "./payment.validation.js";
 
 type UserIdentity = {
@@ -53,10 +44,6 @@ type EffectiveStockResolution = {
   recovered: boolean;
 };
 
-type TerminalVerificationOptions = {
-  throwOnGatewayUnavailable?: boolean;
-};
-
 export type PaymentResponse = {
   id: string;
   orderId: string;
@@ -79,16 +66,15 @@ export type InitializePaymentResult = {
   orderId: string;
 };
 
-export type CallbackOutcome =
+export type PaymentProcessingOutcome =
   | "confirmed"
   | "refund_pending"
   | "failed"
-  | "cancelled"
-  | "unverified";
+  | "cancelled";
 
-export type CallbackResult = {
-  payment: PaymentResponse | null;
-  outcome: CallbackOutcome;
+export type PaymentProcessingResult = {
+  payment: PaymentResponse;
+  outcome: PaymentProcessingOutcome;
   orderId: string;
   tranId: string;
   duplicate: boolean;
@@ -98,16 +84,30 @@ export type CallbackResult = {
   recovered?: boolean;
 };
 
-const VALID_SSL_STATUSES = new Set(["VALID", "VALIDATED"]);
-const IN_FLIGHT_SSL_STATUSES = new Set(["PENDING", "PROCESSING"]);
-const AMOUNT_TOLERANCE = 0.01;
+const PAYMENT_CURRENCY = "BDT";
+const STRIPE_CURRENCY = PAYMENT_CURRENCY.toLowerCase();
+
+const toStripeMinorAmount = (amount: number): number | null => {
+  const scaledAmount = amount * 100;
+  const minorAmount = Math.round(scaledAmount);
+  if (
+    !Number.isFinite(scaledAmount) ||
+    !Number.isSafeInteger(minorAmount) ||
+    minorAmount <= 0 ||
+    Math.abs(scaledAmount - minorAmount) > 0.000001
+  ) {
+    return null;
+  }
+
+  return minorAmount;
+};
 
 function orderNotFound(): never {
   throw new PaymentError(404, "Order not found", "ORDER_NOT_FOUND");
 }
 
 function requireBuyerIdentity(user: AuthenticatedUser): UserIdentity {
-  if (user.role !== "user") {
+  if (!hasRoleCapability(user.role, "user")) {
     throw new PaymentError(403, "Only buyers can use payments", "BUYER_ONLY");
   }
 
@@ -129,47 +129,6 @@ const isDuplicateKeyError = (error: unknown): boolean =>
   error !== null &&
   "code" in error &&
   error.code === 11000;
-
-const isValIdDuplicateError = (error: unknown): boolean => {
-  if (typeof error !== "object" || error === null) {
-    return false;
-  }
-
-  const record = error as {
-    keyPattern?: Record<string, unknown>;
-    keyValue?: Record<string, unknown>;
-  };
-
-  return (
-    Boolean(record.keyPattern && "valId" in record.keyPattern) ||
-    Boolean(record.keyValue && "valId" in record.keyValue)
-  );
-};
-
-const matchesOrderAmountAndCurrency = (
-  amount: number,
-  currency: string,
-  order: OrderDocument,
-): boolean =>
-  Math.abs(amount - order.totalAmount) <= AMOUNT_TOLERANCE &&
-  currency.trim().toUpperCase() === "BDT";
-
-const isRiskAcceptable = (riskLevel: string | undefined): boolean =>
-  riskLevel === undefined || riskLevel === "" || riskLevel === "0";
-
-const isValidSslValidation = (
-  validation: SslValidationResult,
-  order: OrderDocument,
-  expectedValId: string,
-  expectedTranId: string,
-): boolean =>
-  VALID_SSL_STATUSES.has(validation.status.toUpperCase()) &&
-  Boolean(validation.valId) &&
-  validation.valId === expectedValId &&
-  validation.tranId === order.tranId &&
-  validation.tranId === expectedTranId &&
-  matchesOrderAmountAndCurrency(validation.amount, validation.currency, order) &&
-  isRiskAcceptable(validation.riskLevel);
 
 const toPaymentResponse = (payment: PaymentDocument): PaymentResponse => {
   const response: PaymentResponse = {
@@ -209,15 +168,6 @@ const createPaymentBase = (order: OrderDocument): PaymentBase => ({
   createdAt: new Date(),
 });
 
-const unverifiedResult = (order: OrderDocument): CallbackResult => ({
-  payment: null,
-  outcome: "unverified",
-  orderId: order._id.toString(),
-  tranId: order.tranId,
-  duplicate: false,
-  verified: false,
-});
-
 const findPayment = async (
   orderId: string,
   tranId: string,
@@ -245,44 +195,12 @@ const createPaymentOnce = async (
       return { payment: existing, duplicate: true };
     }
 
-    if (isValIdDuplicateError(error)) {
-      throw new PaymentError(
-        409,
-        "This payment validation ID is already associated with another order",
-        "VAL_ID_CONFLICT",
-      );
-    }
-
-    if (typeof document.valId === "string" && document.valId) {
-      const existingByValId = await Payment.findOne({
-        valId: document.valId,
-      }).lean<PaymentDocument | null>();
-
-      if (existingByValId) {
-        throw new PaymentError(
-          409,
-          "This payment validation ID is already associated with another order",
-          "VAL_ID_CONFLICT",
-        );
-      }
-    }
-
     throw new PaymentError(
       409,
       "A conflicting payment record already exists",
       "PAYMENT_CONFLICT",
     );
   }
-};
-
-const getOrderByTranId = async (tranId: string): Promise<OrderDocument> => {
-  const order = await Order.findOne({ tranId }).lean<OrderDocument>();
-
-  if (!order) {
-    orderNotFound();
-  }
-
-  return order;
 };
 
 const markOrderFailed = async (order: OrderDocument): Promise<void> => {
@@ -614,7 +532,7 @@ const finalizeValidPayment = async (
   order: OrderDocument,
   payment: PaymentDocument,
   duplicate: boolean,
-): Promise<CallbackResult> => {
+): Promise<PaymentProcessingResult> => {
   const alreadyComplete =
     isStockResolved(payment.stockState) &&
     payment.orderSyncState === "completed";
@@ -843,8 +761,8 @@ const finalizeTerminalPayment = async (
   order: OrderDocument,
   payment: PaymentDocument,
   duplicate: boolean,
-): Promise<CallbackResult> => {
-  const outcome: CallbackOutcome =
+): Promise<PaymentProcessingResult> => {
+  const outcome: PaymentProcessingOutcome =
     payment.status === "FAILED" ? "failed" : "cancelled";
 
   if (payment.orderSyncState === "completed") {
@@ -901,155 +819,20 @@ const finalizeTerminalPayment = async (
 const resumeExistingPayment = async (
   order: OrderDocument,
   existing: PaymentDocument,
-): Promise<CallbackResult> => {
+): Promise<PaymentProcessingResult> => {
   if (existing.status === "VALID") {
     return finalizeValidPayment(order, existing, true);
   }
 
-  return finalizeTerminalPayment(order, existing, true);
-};
-
-const validateWithSslGateway = async (
-  valId: string,
-): Promise<SslValidationResult> => {
-  try {
-    return await validateSslPayment(valId);
-  } catch {
+  if (existing.status === "PENDING") {
     throw new PaymentError(
-      502,
-      "Payment gateway verification is temporarily unavailable",
-      "SSL_VALIDATION_UNAVAILABLE",
+      409,
+      "Payment event could not be synchronized; Stripe may retry",
+      "PAYMENT_STATE_CONFLICT",
     );
   }
-};
 
-const recordAndFinalizeValidPayment = async (
-  order: OrderDocument,
-  validation: SslValidationResult,
-  fallbackCardType?: string,
-): Promise<CallbackResult> => {
-  const cardType = validation.cardType ?? fallbackCardType;
-  const { payment, duplicate } = await createPaymentOnce({
-    ...createPaymentBase(order),
-    status: "VALID",
-    stockState: "pending",
-    orderSyncState: "pending",
-    valId: validation.valId,
-    ...(cardType ? { cardType } : {}),
-  });
-
-  if (duplicate && payment.status !== "VALID") {
-    return finalizeTerminalPayment(order, payment, true);
-  }
-
-  return finalizeValidPayment(order, payment, duplicate);
-};
-
-const verifyAndProcessTerminalCallback = async (
-  order: OrderDocument,
-  expectedStatuses: readonly ("FAILED" | "CANCELLED")[],
-  fallbackCardType?: string,
-  options: TerminalVerificationOptions = {},
-): Promise<CallbackResult> => {
-  const existing = await findPayment(order._id.toString(), order.tranId);
-
-  if (existing) {
-    return resumeExistingPayment(order, existing);
-  }
-
-  let queryResult;
-  try {
-    queryResult = await querySslTransactionByTranId(order.tranId);
-  } catch {
-    if (options.throwOnGatewayUnavailable) {
-      throw new PaymentError(
-        502,
-        "Payment gateway verification is temporarily unavailable",
-        "SSL_QUERY_UNAVAILABLE",
-      );
-    }
-
-    return unverifiedResult(order);
-  }
-
-  if (!queryResult.connected) {
-    if (options.throwOnGatewayUnavailable) {
-      throw new PaymentError(
-        502,
-        "Payment gateway verification is temporarily unavailable",
-        "SSL_QUERY_UNAVAILABLE",
-      );
-    }
-
-    return unverifiedResult(order);
-  }
-
-  const matching = queryResult.transactions.filter(
-    (tx) => tx.tranId === order.tranId,
-  );
-
-  // Any VALID/VALIDATED element blocks marking the order FAILED/CANCELLED,
-  // even if its val_id is missing or fails re-validation.
-  const validCandidates = matching.filter((tx) =>
-    VALID_SSL_STATUSES.has(tx.status),
-  );
-
-  if (validCandidates.length > 0) {
-    for (const candidate of validCandidates) {
-      if (!candidate.valId) {
-        continue;
-      }
-
-      const validation = await validateWithSslGateway(candidate.valId);
-
-      if (
-        isValidSslValidation(
-          validation,
-          order,
-          candidate.valId,
-          order.tranId,
-        )
-      ) {
-        return recordAndFinalizeValidPayment(
-          order,
-          validation,
-          candidate.cardType ?? fallbackCardType,
-        );
-      }
-    }
-
-    return unverifiedResult(order);
-  }
-
-  if (matching.some((tx) => IN_FLIGHT_SSL_STATUSES.has(tx.status))) {
-    return unverifiedResult(order);
-  }
-
-  const confirmedTerminal = matching.find(
-    (tx) =>
-      expectedStatuses.includes(tx.status as "FAILED" | "CANCELLED") &&
-      matchesOrderAmountAndCurrency(tx.amount, tx.currency, order),
-  );
-
-  if (!confirmedTerminal) {
-    return unverifiedResult(order);
-  }
-
-  const terminalStatus = confirmedTerminal.status as "FAILED" | "CANCELLED";
-  const cardType = confirmedTerminal.cardType ?? fallbackCardType;
-  const { payment, duplicate } = await createPaymentOnce({
-    ...createPaymentBase(order),
-    status: terminalStatus,
-    stockState: "not_applicable",
-    orderSyncState: "pending",
-    ...(cardType ? { cardType } : {}),
-  });
-
-  if (duplicate && payment.status === "VALID") {
-    return finalizeValidPayment(order, payment, true);
-  }
-
-  return finalizeTerminalPayment(order, payment, duplicate);
+  return finalizeTerminalPayment(order, existing, true);
 };
 
 export const initializePayment = async (
@@ -1113,7 +896,7 @@ export const initializePayment = async (
 
   const existing = await findPayment(order._id.toString(), order.tranId);
 
-  if (existing) {
+  if (existing && existing.status !== "PENDING") {
     throw new PaymentError(
       409,
       "A payment already exists for this order",
@@ -1121,17 +904,103 @@ export const initializePayment = async (
     );
   }
 
-  const session = await createPaymentSession({
+  const amountMinor = toStripeMinorAmount(order.totalAmount);
+  if (amountMinor === null) {
+    throw new PaymentError(
+      400,
+      "Order amount cannot be charged",
+      "INVALID_ORDER_AMOUNT",
+    );
+  }
+
+  const { payment } = existing
+    ? { payment: existing }
+    : await createPaymentOnce({
+        ...createPaymentBase(order),
+        status: "PENDING",
+        stockState: "pending",
+        orderSyncState: "pending",
+      });
+
+  const metadata = {
+    orderId: order._id.toString(),
+    paymentId: payment._id.toString(),
     tranId: order.tranId,
-    amount: order.totalAmount,
-    currency: "BDT",
-    customerName: order.buyerName,
-    customerEmail: order.buyerEmail,
-    customerPhone: order.buyerPhone,
-    customerAddress: order.deliveryAddress,
-    customerCity: order.deliveryDistrict,
-    productName: order.batchTitle,
-  });
+  };
+  const clientOrigin = getClientOrigins()[0] ?? "http://localhost:3000";
+  const successUrl = new URL("/payment/success", clientOrigin).toString();
+  const cancelUrl = new URL("/payment/cancel", clientOrigin);
+  cancelUrl.searchParams.set("orderId", order._id.toString());
+
+  let session: Stripe.Checkout.Session;
+  try {
+    session = await getStripeClient().checkout.sessions.create(
+      {
+        mode: "payment",
+        customer_email: order.buyerEmail,
+        client_reference_id: order.tranId,
+        metadata,
+        payment_intent_data: { metadata },
+        line_items: [
+          {
+            quantity: 1,
+            price_data: {
+              currency: STRIPE_CURRENCY,
+              unit_amount: amountMinor,
+              product_data: {
+                name: order.batchTitle,
+                description: `${order.quantityKg} kg of ${order.cropName}, including delivery`,
+              },
+            },
+          },
+        ],
+        success_url: `${successUrl}?session_id={CHECKOUT_SESSION_ID}&orderId=${encodeURIComponent(order._id.toString())}`,
+        cancel_url: cancelUrl.toString(),
+      },
+      { idempotencyKey: `checkout-${order.tranId}` },
+    );
+  } catch (error) {
+    console.error("Stripe Checkout Session creation failed");
+    throw new PaymentError(
+      502,
+      "Unable to create a Stripe Checkout Session",
+      "STRIPE_SESSION_UNAVAILABLE",
+    );
+  }
+
+  if (!session.url || session.status !== "open") {
+    throw new PaymentError(
+      409,
+      "The existing Stripe Checkout Session is no longer open",
+      "STRIPE_SESSION_NOT_OPEN",
+    );
+  }
+
+  const persistedPayment = await Payment.findOneAndUpdate(
+    {
+      _id: payment._id,
+      status: "PENDING",
+      $or: [
+        { stripeSessionId: { $exists: false } },
+        { stripeSessionId: session.id },
+      ],
+    },
+    { $set: { stripeSessionId: session.id } },
+    { new: true },
+  ).lean<PaymentDocument | null>();
+
+  if (!persistedPayment) {
+    const latestPayment = await Payment.findById(payment._id).lean<
+      PaymentDocument | null
+    >();
+    if (!latestPayment || latestPayment.stripeSessionId !== session.id) {
+      throw new PaymentError(
+        409,
+        "Payment session state changed; refresh the order before retrying",
+        "PAYMENT_STATE_CONFLICT",
+      );
+    }
+  }
 
   const latestOrder = await Order.findById(order._id).lean<OrderDocument>();
   if (!latestOrder) {
@@ -1166,121 +1035,205 @@ export const initializePayment = async (
   }
 
   return {
-    gatewayUrl: session.gatewayUrl,
+    gatewayUrl: session.url,
     tranId: order.tranId,
     orderId: order._id.toString(),
   };
 };
 
-export const handleSuccessCallback = async (
-  body: unknown,
-): Promise<CallbackResult> => {
-  const input: SuccessCallbackInput = parseSuccessCallback(body);
-  const order = await getOrderByTranId(input.tranId);
-  const existing = await findPayment(order._id.toString(), order.tranId);
-
-  if (existing) {
-    return resumeExistingPayment(order, existing);
+export const handleStripeWebhookEvent = async (
+  event: Stripe.Event,
+): Promise<void> => {
+  if (event.livemode) {
+    return;
   }
 
-  const validation = await validateWithSslGateway(input.valId);
+  const isSuccessful =
+    event.type === "checkout.session.completed" ||
+    event.type === "checkout.session.async_payment_succeeded";
+  const isFailed = event.type === "checkout.session.async_payment_failed";
+  const isExpired = event.type === "checkout.session.expired";
 
-  if (!isValidSslValidation(validation, order, input.valId, input.tranId)) {
-    // Never create a terminal FAILED record or close an order on an invalid,
-    // mismatched, or high-risk val_id attempt.
-    return unverifiedResult(order);
+  if (!isSuccessful && !isFailed && !isExpired) {
+    return;
   }
 
-  return recordAndFinalizeValidPayment(order, validation, input.cardType);
-};
+  const session = event.data.object as Stripe.Checkout.Session;
+  const metadata = session.metadata;
+  const orderId = metadata?.orderId;
+  const tranId = metadata?.tranId;
+  const paymentId = metadata?.paymentId;
 
-export const handleFailCallback = async (
-  body: unknown,
-): Promise<CallbackResult> => {
-  const input: FailureCallbackInput = parseFailureCallback(body);
-  const order = await getOrderByTranId(input.tranId);
-
-  return verifyAndProcessTerminalCallback(order, ["FAILED"], input.cardType);
-};
-
-export const handleCancelCallback = async (
-  body: unknown,
-): Promise<CallbackResult> => {
-  const input: FailureCallbackInput = parseFailureCallback(body);
-  const order = await getOrderByTranId(input.tranId);
-
-  return verifyAndProcessTerminalCallback(
-    order,
-    ["CANCELLED"],
-    input.cardType,
-  );
-};
-
-export const handleIpnCallback = async (
-  body: unknown,
-): Promise<CallbackResult> => {
-  const input: IpnCallbackInput = parseIpnCallback(body);
-  const order = await getOrderByTranId(input.tranId);
-  const existing = await findPayment(order._id.toString(), order.tranId);
-
-  if (existing) {
-    const resumed = await resumeExistingPayment(order, existing);
-
-    if (
-      existing.status === "VALID" &&
-      input.valId &&
-      existing.valId &&
-      input.valId !== existing.valId
-    ) {
-      return {
-        ...resumed,
-        verified: false,
-      };
-    }
-
-    return resumed;
+  if (
+    !orderId ||
+    !/^[0-9a-fA-F]{24}$/.test(orderId) ||
+    !tranId ||
+    !paymentId ||
+    !session.id.startsWith("cs_test_") ||
+    session.mode !== "payment" ||
+    session.currency?.toLowerCase() !== STRIPE_CURRENCY
+  ) {
+    return;
   }
 
-  if (input.valId) {
-    const validation = await validateWithSslGateway(input.valId);
-
-    if (isValidSslValidation(validation, order, input.valId, input.tranId)) {
-      return recordAndFinalizeValidPayment(order, validation, input.cardType);
-    }
-
-    if (input.status === "FAILED" || input.status === "CANCELLED") {
-      return verifyAndProcessTerminalCallback(
-        order,
-        [input.status],
-        input.cardType,
-        { throwOnGatewayUnavailable: true },
-      );
-    }
-
-    return unverifiedResult(order);
+  const order = await Order.findById(orderId).lean<OrderDocument>();
+  const expectedMinorAmount = order
+    ? toStripeMinorAmount(order.totalAmount)
+    : null;
+  if (
+    !order ||
+    order.tranId !== tranId ||
+    expectedMinorAmount === null ||
+    session.amount_total !== expectedMinorAmount
+  ) {
+    return;
+  }
+  if (
+    (isExpired && session.status !== "expired") ||
+    ((isFailed || isExpired) && session.payment_status === "paid")
+  ) {
+    return;
   }
 
-  if (input.status === "FAILED") {
-    return verifyAndProcessTerminalCallback(order, ["FAILED"], input.cardType, {
-      throwOnGatewayUnavailable: true,
-    });
-  }
-
-  if (input.status === "CANCELLED") {
-    return verifyAndProcessTerminalCallback(
-      order,
-      ["CANCELLED"],
-      input.cardType,
-      { throwOnGatewayUnavailable: true },
+  const storedPayment = await findPayment(orderId, tranId);
+  if (!storedPayment) {
+    throw new PaymentError(
+      500,
+      "Verified Stripe Checkout Session has no local payment record",
+      "PAYMENT_RECORD_MISSING",
     );
   }
+  if (storedPayment._id.toString() !== paymentId) {
+    return;
+  }
 
-  return verifyAndProcessTerminalCallback(
-    order,
-    ["FAILED", "CANCELLED"],
-    input.cardType,
-    { throwOnGatewayUnavailable: true },
-  );
+  let payment = storedPayment;
+  if (payment.stripeSessionId && payment.stripeSessionId !== session.id) {
+    return;
+  }
+  if (!payment.stripeSessionId) {
+    const stampedPayment = await Payment.findOneAndUpdate(
+      {
+        _id: payment._id,
+        stripeSessionId: { $exists: false },
+      },
+      { $set: { stripeSessionId: session.id } },
+      { new: true },
+    ).lean<PaymentDocument | null>();
+
+    if (stampedPayment) {
+      payment = stampedPayment;
+    } else {
+      const latestPayment = await Payment.findById(payment._id).lean<
+        PaymentDocument | null
+      >();
+      if (!latestPayment || latestPayment.stripeSessionId !== session.id) {
+        return;
+      }
+      payment = latestPayment;
+    }
+  }
+
+  const paymentIntentId =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id;
+
+  if (payment.status === "VALID") {
+    await finalizeValidPayment(order, payment, true);
+    return;
+  }
+  if (payment.status !== "PENDING") {
+    await finalizeTerminalPayment(order, payment, true);
+    return;
+  }
+
+  if (isSuccessful && session.payment_status === "paid") {
+    if (session.status !== "complete") {
+      return;
+    }
+
+    const verifiedPayment = await Payment.findOneAndUpdate(
+      { _id: payment._id, status: "PENDING" },
+      {
+        $set: {
+          status: "VALID",
+          stockState: "pending",
+          orderSyncState: "pending",
+          ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
+        },
+      },
+      { new: true },
+    ).lean<PaymentDocument | null>();
+
+    if (verifiedPayment) {
+      await finalizeValidPayment(order, verifiedPayment, false);
+      return;
+    }
+
+    const latestPayment = await Payment.findById(payment._id).lean<
+      PaymentDocument | null
+    >();
+    if (!latestPayment) {
+      throw new PaymentError(
+        409,
+        "Payment record disappeared during webhook processing",
+        "PAYMENT_STATE_CONFLICT",
+      );
+    }
+    if (latestPayment.status === "VALID") {
+      await finalizeValidPayment(order, latestPayment, true);
+    } else if (latestPayment.status !== "PENDING") {
+      await finalizeTerminalPayment(order, latestPayment, true);
+    } else {
+      throw new PaymentError(
+        409,
+        "Payment event could not be synchronized; Stripe may retry",
+        "PAYMENT_STATE_CONFLICT",
+      );
+    }
+    return;
+  }
+
+  if (isFailed || isExpired) {
+    const terminalStatus = isFailed ? "FAILED" : "CANCELLED";
+    const terminalPayment = await Payment.findOneAndUpdate(
+      { _id: payment._id, status: "PENDING" },
+      {
+        $set: {
+          status: terminalStatus,
+          stockState: "not_applicable",
+          orderSyncState: "pending",
+          ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
+        },
+      },
+      { new: true },
+    ).lean<PaymentDocument | null>();
+
+    if (terminalPayment) {
+      await finalizeTerminalPayment(order, terminalPayment, false);
+      return;
+    }
+
+    const latestPayment = await Payment.findById(payment._id).lean<
+      PaymentDocument | null
+    >();
+    if (!latestPayment) {
+      throw new PaymentError(
+        409,
+        "Payment record disappeared during webhook processing",
+        "PAYMENT_STATE_CONFLICT",
+      );
+    }
+    if (latestPayment.status === "PENDING") {
+      throw new PaymentError(
+        409,
+        "Payment event could not be synchronized; Stripe may retry",
+        "PAYMENT_STATE_CONFLICT",
+      );
+    }
+    await resumeExistingPayment(order, latestPayment);
+  }
 };
 
 const findPayments = async (

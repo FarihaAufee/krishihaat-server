@@ -1,5 +1,6 @@
 import { ObjectId } from "mongodb";
 import type { AuthenticatedUser } from "../../auth/identity.js";
+import { hasRoleCapability } from "../../auth/roles.js";
 import { getMongoConnection } from "../../config/db.js";
 import {
   CATEGORY_CATALOG_ID,
@@ -54,7 +55,7 @@ export type BatchResponse = {
   deliveryCharge: number;
   status: BatchStatus;
   operatorName: string;
-  operatorEmail: string;
+  operatorEmail?: string;
   farmName: string;
   createdAt: Date;
 };
@@ -75,7 +76,7 @@ function cropNotFound(): never {
 }
 
 function requireOperatorIdentity(operator: AuthenticatedUser): OperatorIdentity {
-  if (operator.role !== "operator" || !operator.isVerified) {
+  if (!hasRoleCapability(operator.role, "operator") || !operator.isVerified) {
     throw new BatchError(
       403,
       "A verified operator account is required",
@@ -101,7 +102,10 @@ function requireOperatorIdentity(operator: AuthenticatedUser): OperatorIdentity 
   };
 }
 
-function toBatchResponse(batch: BatchDocument): BatchResponse {
+function toBatchResponse(
+  batch: BatchDocument,
+  options: { includeOperatorEmail?: boolean } = {},
+): BatchResponse {
   const response: BatchResponse = {
     id: batch._id.toString(),
     cropId: batch.cropId.toString(),
@@ -117,10 +121,13 @@ function toBatchResponse(batch: BatchDocument): BatchResponse {
     deliveryCharge: batch.deliveryCharge,
     status: batch.status,
     operatorName: batch.operatorName,
-    operatorEmail: batch.operatorEmail,
     farmName: batch.farmName,
     createdAt: batch.createdAt,
   };
+
+  if (options.includeOperatorEmail) {
+    response.operatorEmail = batch.operatorEmail;
+  }
 
   if (batch.description) {
     response.description = batch.description;
@@ -316,12 +323,17 @@ export const listBatches = async (
     .sort({ createdAt: -1 })
     .lean<BatchDocument[]>();
 
-  return batches.map(toBatchResponse);
+  return batches.map((batch) =>
+    toBatchResponse(batch, { includeOperatorEmail: scope !== "public" }),
+  );
 };
 
-export const getBatchById = async (value: unknown): Promise<BatchResponse> => {
+export const getBatchById = async (
+  value: unknown,
+  options: { includeOperatorEmail?: boolean } = {},
+): Promise<BatchResponse> => {
   const { batch } = await findBatch(value);
-  return toBatchResponse(batch);
+  return toBatchResponse(batch, options);
 };
 
 export const createBatch = async (
@@ -352,7 +364,7 @@ export const createBatch = async (
     farmName: identity.farmName,
   });
 
-  return toBatchResponse(batch as BatchDocument);
+  return toBatchResponse(batch as BatchDocument, { includeOperatorEmail: true });
 };
 
 export const updateBatch = async (
@@ -442,7 +454,7 @@ export const updateBatch = async (
     );
   }
 
-  return toBatchResponse(updated);
+  return toBatchResponse(updated, { includeOperatorEmail: true });
 };
 
 export const deleteBatch = async (
@@ -620,7 +632,7 @@ export const changeBatchStatus = async (
       nextStatus,
       getTrackedStockOrderIds(batch),
     );
-    return toBatchResponse(batch);
+    return toBatchResponse(batch, { includeOperatorEmail: true });
   }
 
   if (!STATUS_TRANSITIONS[batch.status].includes(nextStatus)) {
@@ -651,7 +663,7 @@ export const changeBatchStatus = async (
     getTrackedStockOrderIds(updated),
   );
 
-  return toBatchResponse(updated);
+  return toBatchResponse(updated, { includeOperatorEmail: true });
 };
 
 export const listBatchOrders = async (

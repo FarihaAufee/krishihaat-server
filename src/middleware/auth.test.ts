@@ -233,6 +233,25 @@ describe("JWT bearer middleware", () => {
   });
 
   it("allows only verified operators through the operator guard", async () => {
+    const verifiedReq = createRequest("Bearer verified-operator-token");
+    const verifiedRes = createResponse();
+    const verifiedNext = vi.fn();
+    verifiedReq.user = {
+      id: "operator-1",
+      role: "operator",
+      isVerified: true,
+      token: "verified-operator-token",
+    };
+
+    await verifyVerifiedOperator(
+      verifiedReq,
+      verifiedRes,
+      verifiedNext as NextFunction,
+    );
+
+    expect(verifiedNext).toHaveBeenCalledTimes(1);
+    expect(verifiedRes.statusCode).toBe(200);
+
     const unverifiedReq = createRequest("Bearer jwt-token");
     const unverifiedRes = createResponse();
     const unverifiedNext = vi.fn();
@@ -268,7 +287,7 @@ describe("JWT bearer middleware", () => {
     expect(adminRes.statusCode).toBe(403);
   });
 
-  it("allows only users through the buyer guard", async () => {
+  it("allows users and operators through the buyer guard", async () => {
     const buyerReq = createRequest("Bearer buyer-token");
     const buyerRes = createResponse();
     const buyerNext = vi.fn();
@@ -296,7 +315,7 @@ describe("JWT bearer middleware", () => {
 
     await verifyBuyer(operatorReq, operatorRes, operatorNext as NextFunction);
 
-    expect(operatorNext).not.toHaveBeenCalled();
-    expect(operatorRes.statusCode).toBe(403);
+    expect(operatorNext).toHaveBeenCalledTimes(1);
+    expect(operatorRes.statusCode).toBe(200);
   });
 });

@@ -18,7 +18,7 @@ import {
   normalizeCount,
   normalizeDate,
   normalizeDocuments,
-  normalizeGatewayPaymentStatus,
+  normalizePaymentStatus,
   normalizeObjectId,
   normalizeOrderPaymentStatus,
   normalizeOrderStatus,
@@ -452,7 +452,7 @@ const mapRecentOrder = (doc: Document): AdminOverviewOrder | null => {
 const mapRecentPayment = (doc: Document): AdminOverviewPayment | null => {
   const id = normalizeObjectId(doc._id);
   const orderId = normalizeObjectId(doc.orderId);
-  const status = normalizeGatewayPaymentStatus(doc.status);
+  const status = normalizePaymentStatus(doc.status);
   const createdAt = normalizeDate(doc.createdAt);
 
   if (!id || !orderId || !status || !createdAt) {

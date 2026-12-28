@@ -1,7 +1,13 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { ObjectId } from "mongodb";
 import type { AuthenticatedUser } from "../auth/identity.js";
-import { isRole, isRoleAllowed, ROLES, type Role } from "../auth/roles.js";
+import {
+  hasRoleCapability,
+  isRole,
+  isRoleAllowed,
+  ROLES,
+  type Role,
+} from "../auth/roles.js";
 import { getAuth } from "../config/auth.js";
 import { getMongoConnection } from "../config/db.js";
 
@@ -165,7 +171,7 @@ export const verifyVerifiedOperator: RequestHandler = (
     return;
   }
 
-  if (user.role !== "operator") {
+  if (!hasRoleCapability(user.role, "operator")) {
     sendForbidden(res);
     return;
   }

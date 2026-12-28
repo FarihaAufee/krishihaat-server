@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import vercelHandler, { config as vercelConfig } from "../api/index.js";
 
 const { connectDB } = vi.hoisted(() => ({
   connectDB: vi.fn(),
@@ -12,20 +13,24 @@ vi.mock("./modules/orders/order-expiry.service.js", () => ({
   startPendingOrderExpiry: vi.fn(),
 }));
 
-import { app, startServer } from "./server.js";
+import { app, initializeServer, startServer } from "./server.js";
 
 describe("server startup", () => {
   const originalSecret = process.env.BETTER_AUTH_SECRET;
   const originalNodeEnv = process.env.NODE_ENV;
-  const originalGatewayUrls = {
-    api: process.env.SSLCOMMERZ_API_URL,
-    validation: process.env.SSLCOMMERZ_VALIDATION_URL,
-    query: process.env.SSLCOMMERZ_QUERY_URL,
+  const originalStripeConfig = {
+    secretKey: process.env.STRIPE_SECRET_KEY,
+    webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.NODE_ENV = "test";
+  });
+
+  it("exports the Express app to Vercel without pre-parsing request bodies", () => {
+    expect(vercelHandler).toBe(app);
+    expect(vercelConfig.api.bodyParser).toBe(false);
   });
 
   afterEach(() => {
@@ -39,20 +44,15 @@ describe("server startup", () => {
     } else {
       process.env.NODE_ENV = originalNodeEnv;
     }
-    if (originalGatewayUrls.api === undefined) {
-      delete process.env.SSLCOMMERZ_API_URL;
+    if (originalStripeConfig.secretKey === undefined) {
+      delete process.env.STRIPE_SECRET_KEY;
     } else {
-      process.env.SSLCOMMERZ_API_URL = originalGatewayUrls.api;
+      process.env.STRIPE_SECRET_KEY = originalStripeConfig.secretKey;
     }
-    if (originalGatewayUrls.validation === undefined) {
-      delete process.env.SSLCOMMERZ_VALIDATION_URL;
+    if (originalStripeConfig.webhookSecret === undefined) {
+      delete process.env.STRIPE_WEBHOOK_SECRET;
     } else {
-      process.env.SSLCOMMERZ_VALIDATION_URL = originalGatewayUrls.validation;
-    }
-    if (originalGatewayUrls.query === undefined) {
-      delete process.env.SSLCOMMERZ_QUERY_URL;
-    } else {
-      process.env.SSLCOMMERZ_QUERY_URL = originalGatewayUrls.query;
+      process.env.STRIPE_WEBHOOK_SECRET = originalStripeConfig.webhookSecret;
     }
   });
 
@@ -69,17 +69,28 @@ describe("server startup", () => {
     listen.mockRestore();
   });
 
-  it("fails before connecting when production gateway URLs are absent", async () => {
+  it("fails before connecting when production Stripe credentials are absent", async () => {
     process.env.NODE_ENV = "production";
     process.env.BETTER_AUTH_SECRET = "a".repeat(32);
-    delete process.env.SSLCOMMERZ_API_URL;
-    delete process.env.SSLCOMMERZ_VALIDATION_URL;
-    delete process.env.SSLCOMMERZ_QUERY_URL;
+    delete process.env.STRIPE_SECRET_KEY;
+    delete process.env.STRIPE_WEBHOOK_SECRET;
 
     await expect(startServer()).rejects.toThrow(
-      "SSLCOMMERZ_API_URL is required in production",
+      "STRIPE_SECRET_KEY is required in production",
     );
 
     expect(connectDB).not.toHaveBeenCalled();
+  });
+
+  it("shares server initialization across concurrent serverless requests", async () => {
+    process.env.BETTER_AUTH_SECRET = "a".repeat(32);
+
+    await Promise.all([
+      initializeServer(),
+      initializeServer(),
+      initializeServer(),
+    ]);
+
+    expect(connectDB).toHaveBeenCalledTimes(1);
   });
 });

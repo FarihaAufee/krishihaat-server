@@ -2,9 +2,6 @@ import { isIP } from "node:net";
 
 const DEFAULT_CLIENT_URL = "http://localhost:3000";
 const MIN_AUTH_SECRET_LENGTH = 32;
-const APPROVED_SSL_COMMERZ_PRODUCTION_HOSTS = new Set([
-  "securepay.sslcommerz.com",
-]);
 const NON_PUBLIC_HOST_SUFFIXES = [
   ".localhost",
   ".local",
@@ -48,43 +45,6 @@ export const getBetterAuthSecret = (): string => {
   }
 
   return secret;
-};
-
-export const validateProductionGatewayUrls = (): void => {
-  if (process.env.NODE_ENV !== "production") {
-    return;
-  }
-
-  const endpoints = [
-    ["SSLCOMMERZ_API_URL", "session"],
-    ["SSLCOMMERZ_VALIDATION_URL", "validation"],
-    ["SSLCOMMERZ_QUERY_URL", "query"],
-  ] as const;
-
-  for (const [name, label] of endpoints) {
-    const value = process.env[name]?.trim();
-
-    if (!value) {
-      throw new Error(`${name} is required in production`);
-    }
-
-    let url: URL;
-    try {
-      url = new URL(value);
-    } catch {
-      throw new Error(`${name} must be an HTTPS production ${label} URL`);
-    }
-
-    if (
-      url.protocol !== "https:" ||
-      !APPROVED_SSL_COMMERZ_PRODUCTION_HOSTS.has(url.hostname) ||
-      url.username !== "" ||
-      url.password !== "" ||
-      url.port !== ""
-    ) {
-      throw new Error(`${name} must be an HTTPS production ${label} URL`);
-    }
-  }
 };
 
 const splitOrigins = (value?: string): string[] =>
@@ -219,34 +179,30 @@ const validateProductionOrigins = (): void => {
   }
 };
 
-const validateProductionCallbackUrls = (): void => {
-  const requiredNames = [
-    "SSLCOMMERZ_SUCCESS_URL",
-    "SSLCOMMERZ_FAIL_URL",
-    "SSLCOMMERZ_CANCEL_URL",
-  ] as const;
+const validateStripeConfig = (): void => {
+  const secretKey = process.env.STRIPE_SECRET_KEY?.trim();
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim();
 
-  for (const name of requiredNames) {
-    const value = process.env[name]?.trim();
-    if (!value) {
-      throw new Error(`${name} is required in production`);
-    }
-    validateProductionHttpsUrl(name, value, false);
+  if (secretKey && !secretKey.startsWith("sk_test_")) {
+    throw new Error("STRIPE_SECRET_KEY must be a Stripe test-mode secret key");
   }
 
-  const ipnUrl = process.env.SSLCOMMERZ_IPN_URL?.trim();
-  if (ipnUrl) {
-    validateProductionHttpsUrl("SSLCOMMERZ_IPN_URL", ipnUrl, false);
+  if (process.env.NODE_ENV === "production") {
+    if (!secretKey) {
+      throw new Error("STRIPE_SECRET_KEY is required in production");
+    }
+    if (!webhookSecret) {
+      throw new Error("STRIPE_WEBHOOK_SECRET is required in production");
+    }
   }
 };
 
 export const validateStartupConfig = (): void => {
   getBetterAuthSecret();
+  validateStripeConfig();
   if (process.env.NODE_ENV !== "production") return;
 
-  validateProductionGatewayUrls();
   validateProductionOrigins();
-  validateProductionCallbackUrls();
 };
 
 const normalizeOrigin = (origin: string): string | null => {

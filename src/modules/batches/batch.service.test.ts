@@ -202,6 +202,23 @@ describe("batch service", () => {
     });
   });
 
+  it("omits operator email from public batch lists and details", async () => {
+    batchModel.find.mockReturnValue({
+      sort: () => ({ lean: vi.fn().mockResolvedValue([baseBatch]) }),
+    });
+    batchModel.findById.mockReturnValue(leanValue(baseBatch));
+
+    const [listedBatch] = await listBatches();
+    const batchDetail = await getBatchById(batchId);
+    const adminBatchDetail = await getBatchById(batchId, {
+      includeOperatorEmail: true,
+    });
+
+    expect(listedBatch).not.toHaveProperty("operatorEmail");
+    expect(batchDetail).not.toHaveProperty("operatorEmail");
+    expect(adminBatchDetail.operatorEmail).toBe("operator@example.com");
+  });
+
   it("rejects inactive crops", async () => {
     cropModel.findOne.mockReturnValue(
       leanValue({ ...crop, isActive: false }),

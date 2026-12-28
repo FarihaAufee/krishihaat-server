@@ -1,5 +1,6 @@
 import type { Request, RequestHandler, Response } from "express";
 import type { AuthenticatedUser } from "../../auth/identity.js";
+import { hasRoleCapability } from "../../auth/roles.js";
 import { OrderError } from "./order.errors.js";
 import * as orderService from "./order.service.js";
 
@@ -53,7 +54,7 @@ const requireAuthenticated = (req: Request): AuthenticatedUser => {
 const requireBuyer = (req: Request): AuthenticatedUser => {
   const user = requireAuthenticated(req);
 
-  if (user.role !== "user") {
+  if (!hasRoleCapability(user.role, "user")) {
     throw new OrderError(403, "Only buyers can access this resource", "BUYER_ONLY");
   }
 
@@ -63,7 +64,7 @@ const requireBuyer = (req: Request): AuthenticatedUser => {
 const requireOperator = (req: Request): AuthenticatedUser => {
   const user = requireAuthenticated(req);
 
-  if (user.role !== "operator" || !user.isVerified) {
+  if (!hasRoleCapability(user.role, "operator") || !user.isVerified) {
     throw new OrderError(
       403,
       "A verified operator account is required",

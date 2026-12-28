@@ -1,6 +1,11 @@
 import mongoose, { type Model } from "mongoose";
 
-export const PAYMENT_STATUSES = ["VALID", "FAILED", "CANCELLED"] as const;
+export const PAYMENT_STATUSES = [
+  "PENDING",
+  "VALID",
+  "FAILED",
+  "CANCELLED",
+] as const;
 
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
 
@@ -30,6 +35,9 @@ export interface PaymentDocument {
   orderId: mongoose.Types.ObjectId;
   batchId: mongoose.Types.ObjectId;
   tranId: string;
+  stripeSessionId?: string;
+  stripePaymentIntentId?: string;
+  // Retained for reading historical payment records; Stripe does not write these.
   valId?: string;
   amount: number;
   currency: string;
@@ -63,6 +71,15 @@ const paymentSchema = new mongoose.Schema<PaymentDocument>(
       required: true,
       trim: true,
     },
+    stripeSessionId: {
+      type: String,
+      trim: true,
+    },
+    stripePaymentIntentId: {
+      type: String,
+      trim: true,
+    },
+    // Historical provider metadata remains available to existing payment records.
     valId: {
       type: String,
       trim: true,
@@ -135,6 +152,10 @@ const paymentSchema = new mongoose.Schema<PaymentDocument>(
 
 paymentSchema.index({ orderId: 1 }, { unique: true });
 paymentSchema.index({ tranId: 1 }, { unique: true });
+paymentSchema.index(
+  { stripeSessionId: 1 },
+  { unique: true, sparse: true },
+);
 paymentSchema.index({ valId: 1 }, { unique: true, sparse: true });
 paymentSchema.index({ buyerEmail: 1, createdAt: -1 });
 
